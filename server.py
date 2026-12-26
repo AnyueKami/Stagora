@@ -1210,6 +1210,105 @@ def list_boards() -> list[dict[str, Any]]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# 项目（分组）归档移除与恢复
+# Hermes `kanban boards rm` 默认归档：把看板数据移到 boards/_archived/<slug>-<ts>/，
+# 原位置只留 archived tombstone；只有 --delete 才硬删，本工具不使用它。
+# 工作台自有元数据（workbench.db）按项目保留，恢复后自动重新可见。
+# ---------------------------------------------------------------------------
+ARCHIVED_DIR = BOARDS_DIR / "_archived"
+
+
+def board_snapshots(slug: str) -> list[Path]:
+    """该项目的可恢复归档快照（含 kanban.db 的目录，按时间从旧到新）。"""
+    if not ARCHIVED_DIR.is_dir():
+        return []
+    out: list[Path] = []
+    for d in ARCHIVED_DIR.iterdir():
+        if not d.is_dir() or not (d / "kanban.db").is_file():
+            continue
+        m = re.match(r"^(.+)-(\d{9,12})$", d.name)
+        if (m and m.group(1) == slug) or d.name == slug:
+            out.append(d)
+    return sorted(out, key=lambda p: p.name)
+
+
+def archived_boards() -> list[dict[str, Any]]:
+    """列出归档区里还能恢复的项目。"""
+    if not ARCHIVED_DIR.is_dir():
+        return []
+    slugs: set[str] = set()
+    for d in ARCHIVED_DIR.iterdir():
+        if not d.is_dir() or not (d / "kanban.db").is_file():
+            continue
+        m = re.match(r"^(.+)-(\d{9,12})$", d.name)
+        s = m.group(1) if m else d.name
+        if SLUG_RE.fullmatch(s):
+            slugs.add(s)
+    out = []
+    for slug in sorted(slugs):
+        snap = board_snapshots(slug)[-1]
+        meta: dict[str, Any] = {}
+        try:
+            meta = json.loads((snap / "board.json").read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        with wb_connect() as c:
+            cards = c.execute(
+                "SELECT COUNT(*) FROM flow_cards WHERE board_slug=? AND root_task_id LIKE 'wb_%'",
+                (slug,)).fetchone()[0]
+        m = re.match(r"^.+?-(\d{9,12})$", snap.name)
+        out.append({
+            "slug": slug, "name": meta.get("name") or slug,
+            "description": meta.get("description") or "",
+            "workdir": meta.get("default_workdir") or "",
+            "archived_at": int(m.group(1)) if m else 0,
+            "snapshot": snap.name, "cards": cards,
+            "restore_ready": not (BOARDS_DIR / slug / "kanban.db").is_file(),
+        })
+    return out
+
+
+def archive_board(slug: str) -> str:
+    board_dir(slug)
+    if len(list_boards()) <= 1:
+        raise ValueError("至少保留一个项目，不能移除最后一个")
+    code, out = run_hermes(["kanban", "boards", "rm", slug], timeout=90)
+    if code != 0:
+        raise ValueError(out or "项目归档失败")
+    return out.strip()[:300]
+
+
+def restore_board(slug: str) -> str:
+    """从归档快照恢复项目。全程只移动文件，不删除、不覆盖任何已有数据。"""
+    if not SLUG_RE.fullmatch(slug):
+        raise ValueError("非法看板标识")
+    live = BOARDS_DIR / slug
+    if (live / "kanban.db").is_file():
+        raise ValueError("该项目已有活跃数据，不能重复恢复")
+    snaps = board_snapshots(slug)
+    if not snaps:
+        raise FileNotFoundError(f"没有找到项目 {slug} 的可恢复归档数据")
+    snap = snaps[-1]
+    live.mkdir(parents=True, exist_ok=True)
+    tomb = live / "board.json"
+    if tomb.is_file():
+        bak = live / "board.json.archived-tombstone"
+        if bak.is_file():
+            bak = live / f"board.json.tombstone-{int(time.time())}"
+        tomb.rename(bak)
+    for item in snap.iterdir():
+        dst = live / item.name
+        if dst.exists():
+            continue
+        shutil.move(str(item), str(dst))
+    mf = live / "board.json"
+    meta = json.loads(mf.read_text(encoding="utf-8")) if mf.is_file() else {"slug": slug, "name": slug}
+    meta["archived"] = False
+    mf.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return snap.name
+
+
 def attempt_metrics(slug: str, native_task_id: str) -> dict[str, Any]:
     """从 Hermes 原生任务与运行记录计算耗时（Hermes 当前未上报 token 成本）。"""
     try:
@@ -2133,6 +2232,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- GET /api ---
     def api_get(self, path: str, query: dict[str, list[str]]) -> None:
+        if path == "/api/archived-boards":
+            self.json({"ok": True, "boards": archived_boards()})
+            return
         if path == "/api/modules":
             self.json({"ok": True, "modules": load_modules()})
             return
@@ -2509,6 +2611,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parts == ["api", "flow-templates"]:
             self.json({"ok": True, "templates": save_flow_templates(data.get("templates") or [])})
+            return
+        if (len(parts) == 4 and parts[0] == "api" and parts[1] == "boards"
+                and parts[3] in ("archive", "restore")):
+            slug = parts[2]
+            if parts[3] == "archive":
+                self.json({"ok": True, "archived": True, "output": archive_board(slug)})
+            else:
+                self.json({"ok": True, "restored": True, "snapshot": restore_board(slug)})
             return
         if len(parts) < 3 or parts[0] != "api" or parts[1] != "boards":
             self.error(404, "未知接口")

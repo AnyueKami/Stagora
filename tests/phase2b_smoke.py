@@ -175,7 +175,16 @@ def main() -> int:
     except Exception as e:
         check("任务单与 runner 注入指定模型", False, str(e)[:120])
 
-    # 9. 启动/停止/备份脚本与落档文档齐全
+    # 9. 项目归档移除与恢复（只读检查，不改动任何本机看板）
+    code, d = req("/api/archived-boards")
+    check("归档项目列表接口", code == 200 and isinstance(d.get("boards"), list),
+          f"{code} / {len(d.get('boards', []))} 项")
+    check("归档/恢复接口与界面入口",
+          hasattr(server, "archive_board") and hasattr(server, "restore_board")
+          and "btn-archived" in (ROOT / "web/index.html").read_text(encoding="utf-8")
+          and "showRemoveProject" in (ROOT / "web/app.js").read_text(encoding="utf-8"))
+
+    # 10. 启动/停止/备份脚本与落档文档齐全
     files = ["start.bat", "stop.bat", "backup.bat", "docs/阶段2B-上线前必测与落档报告.md"]
     check("启动/停止/备份与落档文件", all((ROOT / f).is_file() for f in files), ",".join(f for f in files if not (ROOT / f).is_file()))
 

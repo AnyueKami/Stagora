@@ -41,7 +41,7 @@
   };
 
   const state = {
-    boards: [], slug: "", issues: [], health: null, detail: null,
+    boards: [], archivedBoards: [], slug: "", issues: [], health: null, detail: null,
     tab: "board", drawerTab: "detail", search: "", laneMode: "module",
     collapsed: new Set(), selectedId: "", previewFile: "",
     agentData: null, installed: [], pollTimer: null,
@@ -78,8 +78,14 @@
   }
 
   async function loadBoards() {
-    const d = await api("/api/boards");
+    const [d, arch] = await Promise.all([
+      api("/api/boards"),
+      api("/api/archived-boards").catch(() => ({ boards: [] })),
+    ]);
     state.boards = (d.boards || []).filter((b) => !b.archived);
+    state.archivedBoards = arch.boards || [];
+    const ac = $("#archived-count");
+    if (ac) ac.textContent = state.archivedBoards.length ? `(${state.archivedBoards.length})` : "";
     const saved = (() => { try { return localStorage.getItem("wb.slug") || ""; } catch { return ""; } })();
     if (!state.slug || !state.boards.some((b) => b.slug === state.slug)) {
       state.slug = ((state.boards.find((b) => b.slug === saved) ||
@@ -178,15 +184,18 @@
 
   function renderProjectList() {
     $("#project-list").innerHTML = state.boards.map((b) => `
-      <button class="project-item${b.slug === state.slug ? " active" : ""}" data-slug="${esc(b.slug)}" type="button" title="${esc(b.workdir || b.slug)}">
-        <span class="proj-key">${esc(b.prefix.slice(0, 3))}</span>
-        <span class="proj-info">
-          <div class="proj-name">${esc(b.name)}</div>
-          <div class="proj-count">${b.workdir ? "📁 " + esc(b.workdir.split(/[\\/]/).pop()) : esc(b.slug)} · ${b.total} 个任务</div>
-          ${b.scope && b.scope.scope !== "both" ? `<div class="scope-mini">${esc(b.scope.label)}</div>` : ""}
-        </span>
-      </button>`).join("");
-    $$(".project-item").forEach((el) => el.addEventListener("click", () => {
+      <div class="project-item${b.slug === state.slug ? " active" : ""}">
+        <button class="proj-main" data-slug="${esc(b.slug)}" type="button" title="${esc(b.workdir || b.slug)}">
+          <span class="proj-key">${esc(b.prefix.slice(0, 3))}</span>
+          <span class="proj-info">
+            <div class="proj-name">${esc(b.name)}</div>
+            <div class="proj-count">${b.workdir ? "📁 " + esc(b.workdir.split(/[\\/]/).pop()) : esc(b.slug)} · ${b.total} 个任务</div>
+            ${b.scope && b.scope.scope !== "both" ? `<div class="scope-mini">${esc(b.scope.label)}</div>` : ""}
+          </span>
+        </button>
+        <button class="proj-remove" data-remove="${esc(b.slug)}" type="button" title="移除项目（归档保留，可恢复）">×</button>
+      </div>`).join("");
+    $$(".proj-main").forEach((el) => el.addEventListener("click", () => {
       if (el.dataset.slug === state.slug) return;
       state.slug = el.dataset.slug;
       try { localStorage.setItem("wb.slug", state.slug); } catch { /* ignore */ }
@@ -194,6 +203,69 @@
       closeDrawer();
       renderProjectList(); renderProjectHeader();
       loadIssues(); loadAgentConfig().catch(() => {});
+    }));
+    $$(".proj-remove").forEach((el) => el.addEventListener("click", () => showRemoveProject(el.dataset.remove)));
+  }
+
+  function showRemoveProject(slug) {
+    const b = state.boards.find((x) => x.slug === slug);
+    if (!b) return;
+    showModal(`
+      <h2>移除项目「${esc(b.name)}」</h2>
+      <p class="muted" style="margin-top:-8px">类似移除分组：把项目从左侧列表移走，不再出现在看板里。</p>
+      <div class="callout" style="margin-bottom:12px"><div class="callout-text">
+        ✅ <b>归档保留，不删除任何数据</b><br/>
+        该项目下的 ${b.total} 个任务、交付物附件、事件记录与项目修改范围都会保留；<br/>
+        随时可在「📦 已归档项目」里恢复，工作台配置也不受影响。
+      </div></div>
+      <div class="form-row"><label>项目标识</label><input class="input" value="${esc(b.slug)}" readonly /></div>
+      ${b.workdir ? `<div class="form-row"><label>项目文件夹（不会被删除）</label><input class="input" value="${esc(b.workdir)}" readonly /></div>` : ""}
+      <div class="modal-actions">
+        <button class="btn btn-subtle" id="m-cancel" type="button">取消</button>
+        <button class="btn btn-primary" id="m-submit" type="button">确认移除</button>
+      </div>`);
+    $("#m-cancel").addEventListener("click", hideModal);
+    $("#m-submit").addEventListener("click", async () => {
+      try {
+        await api(`/api/boards/${encodeURIComponent(slug)}/archive`, {
+          method: "POST", body: JSON.stringify({}),
+        });
+        hideModal();
+        toast(`已移除「${b.name}」，数据归档保留，可在「已归档项目」恢复`);
+        await loadBoards();
+        renderProjectHeader();
+        loadIssues();
+      } catch (e) { toast(e.message, true); }
+    });
+  }
+
+  function showArchivedModal() {
+    const list = state.archivedBoards || [];
+    showModal(`
+      <h2>📦 已归档项目 (${list.length})</h2>
+      <p class="muted" style="margin-top:-8px">从项目列表移除的项目都在这里，数据完整保留，点「恢复」即可回到左侧列表。早期验证时留下的归档也在此列。</p>
+      ${list.length ? `<div class="archived-list">${list.map((b) => `
+        <div class="archived-row">
+          <div class="archived-info">
+            <strong>${esc(b.name)}</strong> <code>${esc(b.slug)}</code>
+            <div class="muted" style="font-size:11px">${b.archived_at ? "归档于 " + new Date(b.archived_at * 1000).toLocaleString("zh-CN", { hour12: false }) : "归档时间未知"} · ${b.cards} 张业务卡${b.workdir ? " · 📁 " + esc(b.workdir) : ""}</div>
+          </div>
+          <button class="btn btn-mini" data-restore="${esc(b.slug)}" type="button"${b.restore_ready ? "" : " disabled title=\"该项目已有活跃数据\""}>恢复</button>
+        </div>`).join("")}</div>`
+        : `<div class="callout"><div class="callout-text">暂无已归档项目。</div></div>`}
+      <div class="modal-actions"><button class="btn btn-subtle" id="m-close" type="button">关闭</button></div>`);
+    $("#m-close").addEventListener("click", hideModal);
+    $$("[data-restore]").forEach((el) => el.addEventListener("click", async () => {
+      try {
+        await api(`/api/boards/${encodeURIComponent(el.dataset.restore)}/restore`, {
+          method: "POST", body: JSON.stringify({}),
+        });
+        hideModal();
+        toast("已恢复项目，数据回到左侧列表");
+        await loadBoards();
+        renderProjectHeader();
+        loadIssues();
+      } catch (e) { toast(e.message, true); }
     }));
   }
 
@@ -1590,6 +1662,7 @@
     $("#btn-dispatch").addEventListener("click", triggerDispatch);
     $("#btn-create").addEventListener("click", async () => { await loadAgentConfig(); showCreateIssue(); });
     $("#btn-new-project").addEventListener("click", showCreateProject);
+    $("#btn-archived").addEventListener("click", showArchivedModal);
     $("#btn-agents").addEventListener("click", () => {
       state.tab = "agents";
       $$(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === "agents"));

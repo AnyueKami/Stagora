@@ -69,12 +69,24 @@ button { cursor: pointer; }
 }
 .project-list { display: flex; flex-direction: column; gap: 3px; overflow-y: auto; }
 .project-item {
-  display: flex; align-items: center; gap: 9px; width: 100%;
-  border: 0; background: transparent; color: var(--nav-text);
-  padding: 8px 10px; border-radius: 5px; text-align: left;
+  display: flex; align-items: center; gap: 4px; width: 100%;
+  color: var(--nav-text);
+  padding: 8px 6px 8px 10px; border-radius: 5px;
 }
 .project-item:hover { background: #ffffff1a; }
 .project-item.active { background: var(--nav-active); color: #fff; font-weight: 600; }
+.proj-main {
+  display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0;
+  border: 0; background: transparent; color: inherit; padding: 0;
+  text-align: left; font: inherit; cursor: pointer;
+}
+.proj-remove {
+  flex: 0 0 20px; width: 20px; height: 20px; line-height: 18px;
+  border: 0; border-radius: 4px; background: transparent; color: inherit;
+  opacity: .42; font-size: 15px; cursor: pointer;
+}
+.project-item:hover .proj-remove, .proj-remove:focus-visible { opacity: .9; }
+.proj-remove:hover { opacity: 1; background: #ffffff26; }
 .proj-key {
   width: 26px; height: 26px; border-radius: 5px; background: #ffffff26;
   display: grid; place-items: center; font-size: 10px; font-weight: 700;
@@ -103,6 +115,15 @@ button { cursor: pointer; }
   background: #e9f2ff; color: #0747a6; font-size: 10px; font-weight: 600;
 }
 .scope-warn { background: #fff3e0; border-color: #ffd591; color: #9a5b00; }
+.archived-list { display: flex; flex-direction: column; gap: 8px; max-height: 52vh; overflow-y: auto; }
+.archived-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  border: 1px solid var(--border-soft); border-radius: 6px;
+  padding: 10px 12px; background: #fbfcfd;
+}
+.archived-info { min-width: 0; flex: 1; font-size: 13px; }
+.archived-info code { font-size: 11px; color: var(--text-sub); }
+.archived-row .btn-mini { flex: 0 0 auto; }
 .answer-box { border: 1px solid #ffd591; background: #fffbf0; border-radius: 6px; padding: 12px; margin: 12px 0; }
 .tpl-card { border: 1px solid var(--border); border-radius: 6px; padding: 12px 14px; margin-bottom: 12px; background: #fbfcfd; }
 .tpl-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; font-size: 13px; }
