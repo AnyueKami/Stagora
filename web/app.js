@@ -37,7 +37,7 @@
     await_human: "等待人工验收", human_approved: "人工通过", returned: "退回重做",
     retried: "重试阶段", error: "推进器异常",
     paused: "已暂停", resumed: "已恢复", question: "人工提问", answered: "人工回复",
-    auto_completed: "自动完成",
+    auto_completed: "自动完成", model_switched: "切换成员模型",
   };
 
   const state = {
@@ -626,6 +626,7 @@
         else if (f.stage_status === "blocked") nextHint = `流程阻塞：${f.blocked_reason || "请检查阶段任务"}。可点击「重试当前阶段」。`;
         else nextHint = `当前处于「${stageName(f.stage)}」，由 ${agentLabel(f.current_agent)} 执行。完成后自动交给下一环节。`;
         if (f.paused) nextHint = "⏸ 已人工暂停：" + (f.pause_reason || "未填原因") + "。点击「恢复」后继续推进。";
+        if (f.quota_hint) nextHint += " ⚠ 疑似模型额度/限流问题：若主用模型不可用，可点「🔄 切换模型重试」显式切换到已登记的备用模型；工具不会自动换模型。";
       } else {
         nextHint = x.status === "done" ? "已完成并保留最终交付物。" :
           x.status === "running" ? "Hermes 正在执行，等待完成事件与产物校验。" :
@@ -640,6 +641,7 @@
           <div class="callout-text">${esc(x.result || "尚无执行结论")}\n\n下一步：${esc(nextHint)}</div>
         </div>
         ${board?.scope ? `<div class="callout" style="margin-top:10px"><div class="callout-text">🧭 项目修改范围：<b>${esc(board.scope.label)}</b>${board.scope.note ? " · " + esc(board.scope.note) : ""}</div></div>` : ""}
+        ${isFlow && f.current_model ? `<div class="callout${f.quota_hint ? " scope-warn" : ""}" style="margin-top:10px"><div class="callout-text">🤖 本轮成员模型：<b>${esc(f.current_model)}</b>${f.model_switchable && f.model_options?.length > 1 ? ` · 备用：${esc(f.model_options.slice(1).join("、"))}` : ""}${f.quota_hint ? ` · ⚠ 疑似额度/限流，${f.model_switchable && f.model_options?.length > 1 ? "可用「🔄 切换模型重试」" : "请先在「Agent 与阶段 → 成员模型方案」登记备用模型"}` : ""}</div></div>` : ""}
         <div class="field-note" style="margin-top:10px">⏱ ${esc(scale)}${over ? " · ⚠ 有阶段已超过预期耗时，可考虑暂停/提问或重试" : ""} · 轮次上限 ${esc(f.policy?.max_rounds || 3)}</div>
         ${isFlow && f.stage_status === "waiting_input" ? `<div class="answer-box">
           <div class="section-title">回复人工提问</div>
@@ -745,6 +747,8 @@
         ? `<button class="btn btn-subtle" id="btn-flow-resume" type="button">▶ 恢复</button>`
         : `<button class="btn btn-subtle" id="btn-flow-pause" type="button">⏸ 暂停</button>`);
       actions.push(`<button class="btn btn-subtle" id="btn-flow-ask" type="button">❓ 向人工提问</button>`);
+      if (f.model_switchable && (f.model_options || []).length > 1)
+        actions.push(`<button class="btn btn-subtle" id="btn-flow-model" type="button">🔄 切换模型重试</button>`);
     }
     actions.push(`<button class="btn btn-subtle" id="btn-dispatch-one" type="button">▶ 派发一次</button>`);
     if (!isFlow) {
@@ -780,6 +784,7 @@
     bindAct("#btn-flow-start", () => flowAction("start"));
     bindAct("#btn-flow-approve", () => flowAction("approve"));
     bindAct("#btn-flow-retry", () => flowAction("retry"));
+    bindAct("#btn-flow-model", () => showModelModal(x));
     bindAct("#btn-flow-return", () => showReturnModal(x));
     bindAct("#btn-flow-pause", () => showAskModal("暂停流程", "填写暂停原因（可选）", "暂停后推进器不再交接下一环节", "pause", "暂停"));
     bindAct("#btn-flow-resume", () => flowAction("resume"));
@@ -859,7 +864,8 @@
       toast({ start: "四环节流程已启动", approve: "人工验收通过，任务已完成",
               return: "已退回指定阶段并重跑", retry: "已重新派发当前阶段",
               pause: "流程已暂停", resume: "流程已恢复", ask: "问题已发出，等待人工回复",
-              answer: "已记录回复并重试当前阶段" }[action] || "已更新");
+              answer: "已记录回复并重试当前阶段",
+              switch_model: "已切换成员模型并重新派发当前环节" }[action] || "已更新");
       hideModal();
       await loadIssues();
       await loadDetail(state.selectedId, true);
@@ -884,6 +890,30 @@
       const reason = $("#rt-reason").value.trim();
       if (!reason) return toast("请填写退回意见", true);
       flowAction("return", { to_stage: $("#rt-stage").value, reason, force: $("#rt-force").checked });
+    });
+  }
+
+  function showModelModal(x) {
+    const f = x.flow || {};
+    const opts = f.model_options || [];
+    const cur = f.current_model || opts[0] || "";
+    showModal(`
+      <h2>切换成员模型 · ${esc(x.issue_key)}</h2>
+      <p class="muted" style="margin-top:-8px">只影响这张卡的当前环节，从新的一轮重新派发；上游已通过的交付物保留，切换记录写入流程审计。工具不会自动换模型，本操作完全由你确认。</p>
+      <div class="callout"><div class="callout-text">当前环节：${esc(stageName(f.stage))} · 本轮模型 <b>${esc(cur)}</b>${f.quota_hint ? " · ⚠ 疑似额度/限流" : ""}</div></div>
+      <div class="form-row"><label for="ms-model">切换到</label>
+        <select id="ms-model" class="select">${opts.map((m, i) => `<option value="${esc(m)}"${i === 0 ? " selected" : ""}>${esc(m)}${i === 0 ? "（主用）" : "（备用）"}${m === cur ? " · 当前" : ""}</option>`).join("")}</select></div>
+      <div class="form-row"><label for="ms-reason">原因（写入任务单与审计）</label>
+        <textarea id="ms-reason" rows="2" placeholder="例如：hy4.1flash 额度用完，改用 hy4 完成验收复核">${esc(f.quota_hint ? "主用模型额度/限流不可用，改用备用模型完成本环节" : "")}</textarea></div>
+      <div class="form-row"><label class="radio-row"><input id="ms-force" type="checkbox" /> 强制（仍在运行中或已超轮次上限时）</label></div>
+      <div class="modal-actions">
+        <button class="btn btn-subtle" id="m-cancel" type="button">取消</button>
+        <button class="btn btn-primary" id="m-submit" type="button">切换并重新派发</button>
+      </div>`);
+    $("#m-cancel").addEventListener("click", hideModal);
+    $("#m-submit").addEventListener("click", () => {
+      flowAction("switch_model", { model: $("#ms-model").value,
+        reason: $("#ms-reason").value.trim(), force: $("#ms-force").checked });
     });
   }
 
@@ -1157,7 +1187,7 @@
     const mcp = d.mcp || [];
     const localSkills = d.project_skills || [];
     const at = state.aiTeam || { enabled: true, docs_sandbox: "read-only", timeout: 1800,
-                                 workbuddy_model: "hy4.1flash", members: [] };
+                                 bind_stages: true, bound: true, workbuddy_model: "hy4.1flash", members: [] };
 
     $("#agent-page").innerHTML = `
       <div class="callout"><div class="callout-text">
@@ -1171,7 +1201,8 @@
         <div class="agent-section-head"><h2>⚡ 本机执行通道（ai-team）</h2>
           <div><button class="btn btn-mini" id="at-check" type="button">检测本机运行时</button>
             <label class="radio-row" style="font-size:12px"><input id="at-enabled" type="checkbox"${at.enabled ? " checked" : ""}/> 启用</label></div></div>
-        <div class="field-note" style="margin-bottom:10px">启用后，四个环节由 Hermes 协调调用本机 ai-team 成员（Codex / Reasonix / OpenCode plan / WorkBuddy）按各自固定模型执行；成员失败、空输出、模型切换或需授权时立即暂停，不换模型、不代写。关闭时回退为 Hermes 原生 profile 派发。</div>
+        <div class="field-note" style="margin-bottom:10px">启用且绑定后，四个环节由 Hermes 协调调用本机 ai-team 成员（Codex / Reasonix / OpenCode plan / WorkBuddy）按成员模型方案执行；成员失败、额度耗尽、空输出、成员擅自切换模型或需授权时立即暂停，<b>不自动换模型、不代写</b>。关闭或解绑时回退为 Hermes 原生 profile 派发（此时不支持单卡切换模型）。<br/>
+          当前：<b>${at.bound ? "✅ 四环节已绑定本机成员" : "⚠ 未绑定，实际走 Hermes 原生 profile（WorkBuddy 桌面复核不在链路上）"}</b></div>
         <div class="at-grid">
           ${(at.members || []).map((m) => `<div class="at-member${m.ok ? "" : " at-off"}">
             <span class="dot${m.ok ? "" : " off"}"></span>
@@ -1184,14 +1215,23 @@
             <option value="danger-full-access"${at.docs_sandbox === "danger-full-access" ? " selected" : ""}>danger-full-access（需确认，仍要求只读并零写入自证）</option>
           </select></label>
           <label>成员超时（秒）<input id="at-timeout" class="input" type="number" min="60" max="5400" value="${esc(at.timeout || 1800)}" /></label>
-          <label>WorkBuddy 模型<input id="at-wb-model" class="input" value="${esc(at.workbuddy_model || "hy4.1flash")}" /></label>
-          <button class="btn btn-mini" id="at-save" type="button">保存通道设置</button>
+          <label class="radio-row" style="font-size:12px"><input id="at-bind" type="checkbox"${at.bind_stages ? " checked" : ""}/> 四环节绑定本机成员</label>
+          <button class="btn btn-mini" id="at-save" type="button">保存通道设置（含成员模型方案）</button>
+        </div>
+        <div class="agent-section-head" style="margin-top:14px"><h3>🎛 成员模型方案</h3><span class="muted">主用模型 + 备用模型（逗号分隔）· 只写本机配置</span></div>
+        <div class="field-note" style="margin-bottom:10px">额度用完或限流时，工具<b>不会自动换模型</b>：会停住并在卡片详情提示「🔄 切换模型重试」，由你从下面登记的备用模型里显式选一个，只影响当前这张卡的当前环节。<code>code</code>/<code>review</code> 的模型由 Hermes ai-team skill 的 <code>team.py</code> 常量锁定，工作台不代改该文件，因此不支持切换。</div>
+        <div class="agent-assign-grid">
+          ${(at.members || []).map((m) => `<div class="form-row"><label>${esc(m.label)}</label>
+            <input id="rm-model-${esc(m.role)}" class="input" value="${esc(m.model || "")}" placeholder="主用模型" />
+            <input id="rm-fb-${esc(m.role)}" class="input" value="${esc((m.fallbacks || []).join(", "))}" placeholder="备用模型，逗号分隔"${m.switchable ? "" : " disabled"} />
+            <div class="field-note">${m.switchable ? "✅ 可切换：" + esc(m.model || "") + ((m.fallbacks || []).length ? " → " + esc(m.fallbacks.join(" / ")) : "（尚未登记备用模型）") : "🔒 " + esc(m.lock_reason || "模型由 skill 锁定")}</div></div>`).join("")}
         </div>
         ${at.checks ? `<details class="advanced-box" style="margin-top:10px"><summary>运行时检测详情</summary><div class="code-preview" style="max-height:220px;margin-top:8px">${esc(JSON.stringify(at.checks, null, 2))}</div></details>` : ""}
       </div>
 
       <div class="agent-section">
         <div class="agent-section-head"><h2>🎯 四环节固定分配（全局）</h2><span class="muted">每个环节由 1 个 Agent 负责</span></div>
+        ${at.bound ? `<div class="field-note" style="margin-bottom:8px">ℹ 本机执行通道已绑定时，这里选的 Agent 是 Hermes 协调者 Profile，四环节的实际执行由上面的 ai-team 成员承担；解绑后才会按这里的 Agent 模型直接派发。</div>` : ""}
         <div class="agent-assign-grid">
           ${st.map((s) => `<div class="form-row"><label for="sa-${esc(s.id)}">${esc(s.name)}</label>
             <select id="sa-${esc(s.id)}" class="select" title="${esc(curLabel(sa[s.id] || ""))}">${stageOpts(sa[s.id] || "")}</select>
@@ -1353,11 +1393,23 @@
       const sandbox = $("#at-sandbox")?.value || "read-only";
       const payload = {
         enabled: $("#at-enabled")?.checked ?? true,
+        bind_stages: $("#at-bind")?.checked ?? true,
         docs_sandbox: sandbox,
         timeout: Number($("#at-timeout")?.value || 1800),
-        workbuddy_model: $("#at-wb-model")?.value.trim() || "hy4.1flash",
         ...extra,
       };
+      const roles = (state.aiTeam?.members || []).map((m) => m.role);
+      if (roles.length) {
+        payload.role_models = {};
+        roles.forEach((role) => {
+          const el = $(`#rm-model-${role}`);
+          const fb = $(`#rm-fb-${role}`);
+          payload.role_models[role] = {
+            model: el?.value.trim() || "",
+            fallbacks: fb && !fb.disabled ? fb.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean) : [],
+          };
+        });
+      }
       if (sandbox === "danger-full-access" && !payload.confirm_sandbox) {
         showModal(`<h2>确认切换 docs 沙箱</h2>
           <p class="muted">danger-full-access 可解决本机 Windows 沙箱故障，但会给 Codex 更高权限。任务单仍严格声明只读：禁改文件、禁 Unity/svn 写、只跑只读命令，并要求跑前跑后做零写入自证。确认继续？</p>

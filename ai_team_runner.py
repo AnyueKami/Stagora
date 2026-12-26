@@ -106,6 +106,10 @@ def looks_failed(role: str, text: str) -> tuple[bool, str]:
                    "reasonix desktop cli unavailable", "hy4 flash free unavailable"):
         if marker in low:
             return True, "成员前置检查失败: " + marker
+    for marker in ("quota", "insufficient_quota", "rate limit", "rate_limit",
+                   "429", "insufficient credit", "额度", "积分不足", "余额不足"):
+        if marker in low:
+            return True, "成员模型额度/限流不可用（需人工在工作台切换模型）: " + marker
     return False, ""
 
 
@@ -117,14 +121,16 @@ def main() -> int:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--sandbox", default="read-only", choices=["read-only", "danger-full-access"])
     ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
+    ap.add_argument("--model", default="", help="Stagora 成员模型方案指定的本轮模型（人工切换时由服务端传入）")
     ap.add_argument("--check", action="store_true", help="仅做前置环境检测，不调用模型")
     a = ap.parse_args()
 
     root = a.project.resolve()
     brief = a.brief.resolve()
     out = a.out.resolve()
+    model = (a.model or "").strip() or ROLE_MODEL[a.role]
     result: dict[str, object] = {
-        "ok": False, "role": a.role, "model": ROLE_MODEL[a.role],
+        "ok": False, "role": a.role, "model": model,
         "team_script": str(TEAM_PY), "project": str(root),
         "output_file": str(out), "sandbox": a.sandbox,
         "codex_bin": str(find_codex_bin_dir() or ""),
@@ -132,6 +138,12 @@ def main() -> int:
 
     if not TEAM_PY.is_file():
         result["error"] = f"未找到 ai-team skill: {TEAM_PY}"
+        print(json.dumps(result, ensure_ascii=False))
+        return 2
+    if model != ROLE_MODEL[a.role] and a.role in ("code", "review"):
+        # team.py 对 code/review 有常量校验，改模型必须修改用户原有 skill；工作台不代改。
+        result["error"] = (f"{a.role} 成员的模型由 ai-team skill 的 team.py 常量锁定为 "
+                           f"{ROLE_MODEL[a.role]}，不能切换到 {model}；工作台不代改 skill，请人工确认后再处理")
         print(json.dumps(result, ensure_ascii=False))
         return 2
     if not root.is_dir():
@@ -163,7 +175,7 @@ def main() -> int:
         # 这里按其完全等价的参数与模型常量直接调用已解析的 codex.exe。
         cmd = [str(codex_dir / "codex.exe"), "exec", "--ephemeral",
                "--skip-git-repo-check", "--sandbox", a.sandbox,
-               "-m", "gpt-6.3-astra", "-"]
+               "-m", model, "-"]
         stdin_data = "负责编写中文文档。只返回正文，不修改文件。\n" + task
     else:
         cmd = [sys.executable, str(TEAM_PY), a.role, str(root), str(brief)]

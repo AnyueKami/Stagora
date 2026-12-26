@@ -150,6 +150,31 @@ def main() -> int:
     # 8. Gateway 离线回退逻辑存在且不会与在线 Gateway 争抢
     check("Gateway 在线不重复 CLI dispatch", callable(server.maybe_dispatch) and "webapp_ok" in server.gateway_status())
 
+    # 8b. 成员模型方案与「额度用完 → 人工切换模型」工具链
+    st = req("/api/ai-team/status")[1]
+    rm = st.get("role_models") or {}
+    check("成员模型方案接口", len(rm) == 4 and "bind_stages" in st and "bound" in st)
+    check("成员模型可切换标记", rm.get("workbuddy", {}).get("switchable") is True
+          and rm.get("code", {}).get("switchable") is False)
+    check("四环节动态绑定本机成员", server.stage_runtime("verify").get("role") == "workbuddy"
+          and server.stage_runtime("impl").get("role") == "code")
+    norm = server.normalize_role_models({"workbuddy": {"model": "m1", "fallbacks": ["m2", "m1", "m2", ""]}})
+    check("备用模型规范化去重", norm["workbuddy"]["fallbacks"] == ["m2"])
+    check("额度/限流识别", server.looks_like_quota("hy4.1flash 额度已用完")
+          and server.looks_like_quota("429 insufficient_quota") and not server.looks_like_quota("正常完成"))
+    try:
+        a = server.resolve_stage_agent("verify")
+        p, bf, _ = server.build_ai_team_stage_prompt(
+            board, "wb_model_smoke", "verify", server.STAGE_BY_ID["verify"], a,
+            "模型方案自检", "", {"issue_key": "SMOKE-1"}, "", [], 3, 1, "",
+            model_override=rm.get("workbuddy", {}).get("model") or "hy4.1flash")
+        brief = bf.read_text(encoding="utf-8")
+        check("任务单与 runner 注入指定模型", "--model" in p and "## 本次指定模型" in brief
+              and "模型选择器明确选择" in p and "不得自动改用其他模型" in brief)
+        bf.unlink(missing_ok=True)
+    except Exception as e:
+        check("任务单与 runner 注入指定模型", False, str(e)[:120])
+
     # 9. 启动/停止/备份脚本与落档文档齐全
     files = ["start.bat", "stop.bat", "backup.bat", "docs/阶段2B-上线前必测与落档报告.md"]
     check("启动/停止/备份与落档文件", all((ROOT / f).is_file() for f in files), ",".join(f for f in files if not (ROOT / f).is_file()))

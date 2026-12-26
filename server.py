@@ -690,19 +690,98 @@ def save_flow_templates(items: list[dict[str, Any]]) -> list[dict[str, str]]:
 # ---------------------------------------------------------------------------
 # 本机 ai-team 执行通道与模块（泳道）配置
 # ---------------------------------------------------------------------------
+# 成员默认模型与 Hermes ai-team skill 的 scripts/team.py 常量保持一致。
+# 工作台不修改用户原有 skill；switchable 表示「不改 skill 也能真正切模型」：
+#   workbuddy -> 由协调提示词指定 WorkBuddy 桌面端的模型选择器（computer_use 核对标签）
+#   docs      -> ai_team_runner 直接拼 codex.exe 命令，-m 可控
+#   code/review -> team.py 常量锁定并带前置校验，切换会被 skill 拒绝，故只允许登记、不允许切换
+AI_TEAM_ROLES = ("docs", "code", "review", "workbuddy")
+AI_TEAM_DEFAULT_MODELS = {
+    "docs": "gpt-6.3-astra", "code": "deepseek-v4.1-flash",
+    "review": "opencode/hy4-flash-free", "workbuddy": "hy4.1flash",
+}
+AI_TEAM_SWITCHABLE = {"docs": True, "code": False, "review": False, "workbuddy": True}
+AI_TEAM_ROLE_LABELS = {
+    "docs": "Codex · 策划文档", "code": "Reasonix · 实施开发",
+    "review": "OpenCode plan · 代码评审", "workbuddy": "WorkBuddy 桌面端 · 验收复核",
+}
+
+
+def normalize_role_models(raw: Any) -> dict[str, dict[str, Any]]:
+    """规范化「成员模型方案」：每个成员一个主用模型 + 若干备用模型（人工切换时才用）。"""
+    raw = raw if isinstance(raw, dict) else {}
+    out: dict[str, dict[str, Any]] = {}
+    for role in AI_TEAM_ROLES:
+        item = raw.get(role) if isinstance(raw.get(role), dict) else {}
+        # 兼容历史字段 workbuddy_model（旧版只有单个 WorkBuddy 模型）
+        primary = str(item.get("model") or "").strip() or AI_TEAM_DEFAULT_MODELS[role]
+        seen, fallbacks = {primary}, []
+        for x in (item.get("fallbacks") or []):
+            m = str(x).strip()[:80]
+            if m and m not in seen:
+                seen.add(m)
+                fallbacks.append(m)
+            if len(fallbacks) >= 6:
+                break
+        out[role] = {"model": primary[:80], "fallbacks": fallbacks,
+                    "switchable": AI_TEAM_SWITCHABLE[role]}
+    return out
+
+
 def load_ai_team_config() -> dict[str, Any]:
     cfg = {"enabled": True, "docs_sandbox": "read-only", "timeout": 1800,
-           "codex_bin_dir": "", "workbuddy_model": "hy4.1flash"}
+           "codex_bin_dir": "", "workbuddy_model": "hy4.1flash", "role_models": {},
+           "bind_stages": True}
     try:
         if AI_TEAM_JSON.is_file():
             cfg.update(json.loads(AI_TEAM_JSON.read_text(encoding="utf-8")))
     except Exception:
         pass
+    # 旧配置里的 workbuddy_model 作为 workbuddy 主模型的初始值
+    legacy = dict(cfg.get("role_models") or {})
+    wb_item = dict(legacy.get("workbuddy") or {})
+    if not wb_item.get("model") and cfg.get("workbuddy_model"):
+        wb_item["model"] = cfg["workbuddy_model"]
+    if wb_item:
+        legacy["workbuddy"] = wb_item
+    cfg["role_models"] = normalize_role_models(legacy)
+    cfg["workbuddy_model"] = cfg["role_models"]["workbuddy"]["model"]
     return cfg
 
 
 def save_ai_team_config(cfg: dict[str, Any]) -> None:
+    cfg = dict(cfg)
+    cfg["role_models"] = normalize_role_models(cfg.get("role_models"))
+    cfg["workbuddy_model"] = cfg["role_models"]["workbuddy"]["model"]
     AI_TEAM_JSON.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def stage_runtime(stage_id: str) -> dict[str, Any]:
+    """ai-team 通道启用时，把阶段映射到本机成员运行时。
+
+    历史上依赖 data/agents.json 里的 runtime 字段，导入/扫描重建 Agent 条目时会被清掉，
+    导致「通道开着但派发回退到 Hermes 原生 profile」。这里改为按配置动态绑定，不再受配置漂移影响。
+    """
+    cfg = load_ai_team_config()
+    if stage_id not in STAGE_IDS or not cfg.get("enabled", True) or not cfg.get("bind_stages", True):
+        return {}
+    role = AI_TEAM_ROLE_BY_STAGE[stage_id]
+    return {"kind": "ai-team", "role": role, "tool": AI_TEAM_ROLE_LABELS[role],
+            "deliverable_file": STAGE_BY_ID[stage_id]["filename"]}
+
+
+def role_model_options(role: str) -> list[str]:
+    rm = load_ai_team_config()["role_models"].get(role) or {}
+    return [rm.get("model") or ""] + list(rm.get("fallbacks") or [])
+
+
+QUOTA_MARKERS = ("额度", "积分不足", "余额不足", "quota", "insufficient_quota",
+                 "rate limit", "rate_limit", "429", "credit", "token 用尽", "用量已超出")
+
+
+def looks_like_quota(text: str) -> bool:
+    low = (text or "").lower()
+    return any(m in low for m in QUOTA_MARKERS)
 
 
 def _find_codex_bin() -> Path | None:
@@ -743,21 +822,29 @@ def ai_team_status(deep: bool = False) -> dict[str, Any]:
         reasonix = matches[-1] if matches else Path("")
     opencode = local / "Programs" / "@opencode-aidesktop" / "resources" / "opencode-cli.exe"
     wb = Path("D:/Software/WorkBuddy/WorkBuddy.exe")
+    rm = cfg["role_models"]
     members = [
-        {"role": "docs", "label": "Codex · 策划文档", "model": "gpt-6.3-astra",
+        {"role": "docs", "label": "Codex · 策划文档",
          "ok": bool(team_py.is_file() and codex_dir), "path": str(codex_dir / "codex.exe") if codex_dir else ""},
-        {"role": "code", "label": "Reasonix · 实施开发", "model": "deepseek-v4.1-flash",
+        {"role": "code", "label": "Reasonix · 实施开发",
          "ok": bool(reasonix and reasonix.is_file()), "path": str(reasonix)},
-        {"role": "review", "label": "OpenCode plan · 代码评审", "model": "opencode/hy4-flash-free",
+        {"role": "review", "label": "OpenCode plan · 代码评审",
          "ok": opencode.is_file(), "path": str(opencode)},
         {"role": "workbuddy", "label": "WorkBuddy 桌面端 · 验收复核",
-         "model": cfg.get("workbuddy_model") or "hy4.1flash",
          "ok": wb.is_file(), "path": str(wb)},
     ]
+    for m in members:
+        item = rm[m["role"]]
+        m["model"] = item["model"]
+        m["fallbacks"] = item["fallbacks"]
+        m["switchable"] = item["switchable"]
+        m["lock_reason"] = "" if item["switchable"] else "模型由 ai-team skill 的 team.py 常量锁定并带前置校验，工作台不代改 skill"
     out = {"ok": all(m["ok"] for m in members), "enabled": cfg.get("enabled", True),
            "docs_sandbox": cfg.get("docs_sandbox", "read-only"), "timeout": cfg.get("timeout", 1800),
            "codex_bin_dir": str(codex_dir or ""), "runner": str(AI_TEAM_RUNNER),
-           "members": members}
+           "bind_stages": bool(cfg.get("bind_stages", True)),
+           "bound": bool(cfg.get("enabled", True) and cfg.get("bind_stages", True)),
+           "members": members, "role_models": rm}
     if deep:
         def _probe(cmd: list[str], timeout: int = 60, limit: int = 400) -> str:
             try:
@@ -895,14 +982,18 @@ def resolve_stage_agent(stage_id: str) -> dict[str, Any]:
     aid = (reg.get("stage_agents") or {}).get(stage_id) or ""
     agents = [a for a in reg["agents"] if a.get("enabled", True)]
     found = next((a for a in agents if a.get("id") == aid), None)
-    if found:
-        return found
-    found = next((a for a in agents if (a.get("hermes_profile") or a.get("id")) in {"default"}), None)
-    if found:
-        return found
-    if agents:
-        return agents[0]
-    raise ValueError("工程级 Agent 池为空，请先在「Agent 与阶段」配置至少一个 Agent")
+    if not found:
+        found = next((a for a in agents if (a.get("hermes_profile") or a.get("id")) in {"default"}), None)
+    if not found and agents:
+        found = agents[0]
+    if not found:
+        raise ValueError("工程级 Agent 池为空，请先在「Agent 与阶段」配置至少一个 Agent")
+    out = dict(found)
+    # 已有手工登记的 runtime 优先；否则按 ai-team 通道配置动态绑定本机成员
+    bound = stage_runtime(stage_id)
+    if bound and not (out.get("runtime") or {}).get("kind"):
+        out["runtime"] = bound
+    return out
 
 
 def discover_installed_agents() -> list[dict[str, Any]]:
@@ -1160,6 +1251,17 @@ def flow_info(slug: str, root_id: str) -> dict[str, Any]:
     d["events"] = events
     d["total_elapsed_seconds"] = sum(a.get("elapsed_seconds") or 0 for a in attempts)
     d["policy"] = load_flow_policy()
+    # --- 成员模型方案：给「额度用完 → 人工切换模型」提供可操作信息 ---
+    stage = d.get("stage") or ""
+    role = AI_TEAM_ROLE_BY_STAGE.get(stage, "")
+    d["role"] = role
+    d["model_switchable"] = bool(role and stage_runtime(stage) and AI_TEAM_SWITCHABLE.get(role))
+    d["model_options"] = role_model_options(role) if role else []
+    cur = next((a for a in reversed(attempts) if a["stage"] == stage), None)
+    d["current_model"] = (cur or {}).get("model") or (d["model_options"][0] if d["model_options"] else "")
+    d["quota_hint"] = looks_like_quota(" ".join([
+        str(d.get("blocked_reason") or ""), str(d.get("waiting_question") or ""),
+        str((cur or {}).get("summary") or ""), str((cur or {}).get("error") or "")]))
     return d
 
 
@@ -1578,11 +1680,19 @@ AI_TEAM_ROLE_BY_STAGE = {"plan": "docs", "impl": "code", "review": "review", "ve
 def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: dict[str, Any],
                                agent: dict[str, Any], card_title: str, card_body: str,
                                meta: dict[str, Any], wd: str, up: list[dict[str, str]],
-                               idx: int, round_no: int, extra: str) -> tuple[str, str, str]:
-    """生成独立任务单与 Hermes 协调指令，由本机 ai-team 成员真实执行本阶段。"""
+                               idx: int, round_no: int, extra: str,
+                               model_override: str = "") -> tuple[str, str, str]:
+    """生成独立任务单与 Hermes 协调指令，由本机 ai-team 成员真实执行本阶段。
+
+    model_override 为空时用成员模型方案里的主用模型；非空表示人工显式切换，
+    会写进任务单、runner 命令与协调提示词，由 Hermes 在桌面端/CLI 核对模型标签。
+    """
     runtime = agent.get("runtime") or {}
     cfg = load_ai_team_config()
     role = str(runtime.get("role") or AI_TEAM_ROLE_BY_STAGE[stage_id])
+    options = role_model_options(role)
+    model = (model_override or "").strip() or options[0]
+    switched = bool(model_override) and model != options[0]
     fname = str(runtime.get("deliverable_file") or stage["filename"])
     project_dir = Path(wd) if wd else (TMP_DIR / f"aiteam-{slug}-{root_id}")
     project_dir.mkdir(parents=True, exist_ok=True)
@@ -1597,6 +1707,10 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
 ## 项目文件夹
 {project_dir}
 所有交付文件写入此目录，产物文件名：{fname}
+
+## 本次指定模型
+{model}{'（人工显式切换，原主用模型 ' + options[0] + '）' if switched else ''}
+若该模型不可用、额度耗尽或需要授权，**立即停止本阶段并报告**，不得自动改用其他模型；由人工在工作台决定是否切换。
 
 ## 本阶段职责
 {agent.get('role') or stage['role']}
@@ -1615,13 +1729,14 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
     sandbox = cfg.get("docs_sandbox", "read-only")
     timeout = int(cfg.get("timeout") or 1800)
     runner_cmd = (f'python "{AI_TEAM_RUNNER}" --role {role} --project "{project_dir}" '
-                  f'--brief "{brief_file}" --out "{out_file}" --sandbox {sandbox} --timeout {timeout}')
+                  f'--brief "{brief_file}" --out "{out_file}" --sandbox {sandbox} --timeout {timeout} '
+                  f'--model "{model}"')
     if role == "workbuddy":
         post = f"""3. runner 只生成带 `WB-` 编号的 WorkBuddy 任务单（`brief_only=true`）。按 `%LOCALAPPDATA%/hermes/skills/ai-team/SKILL.md`「WorkBuddy 桌面复核」执行：
    - 用 Hermes 的 computer_use 捕获 WorkBuddy 桌面端，确认真实窗口；必要时启动 `D:\\Software\\WorkBuddy\\WorkBuddy.exe`；
-   - 点击「新建任务」，确认输入框为空，模型选择器为 `{cfg.get('workbuddy_model') or 'hy4.1flash'}`（不可用则停止，不选自动或其他模型）；
+   - 点击「新建任务」，确认输入框为空，**模型选择器明确选择 `{model}`**（本次指定模型，与 SKILL.md 默认 `hy4.1flash` 不一致时以此为准）；若 `{model}` 不可用、显示额度耗尽或需要授权，**立即停止本阶段并报告**，不选自动或其他模型；
    - 只填入任务单内容、核对编号与模型后发送一次，最多等三分钟，不自动重发；
-   - 读取带相同编号的助手最终答复，核对模型标签，把复核意见、需求遗漏、边界回归与建议用例写入 `{out_file}`。
+   - 读取带相同编号的助手最终答复，核对底部模型标签为 `{model}`，把复核意见、需求遗漏、边界回归与建议用例、实际模型与可见积分消耗写入 `{out_file}`。
 4. 核对 `{out_file}` 存在且非空，调用 kanban_complete，传入 artifacts=["{fname}"] 与一行结果摘要。"""
     else:
         note = "（评审给出 pass / needs_changes 结论）" if role == "review" else ""
@@ -1629,9 +1744,10 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
 4. 调用 kanban_complete，传入 artifacts=["{fname}"] 与一行结果摘要{note}。"""
     prompt = f"""你是 {APP_NAME} 的协调者，负责把业务卡 {meta['issue_key']} 的第 {idx + 1}/4 个环节（{stage['name']}，第 {round_no} 轮）交给指定的本机 ai-team 成员执行。
 
-**严格约束：禁止你自己代写本阶段交付物，禁止用其他模型或 profile 替代失败成员。**
+**严格约束：禁止你自己代写本阶段交付物，禁止用其他模型或 profile 替代失败成员。模型只能由人工在工作台显式切换后重新派发，你不得自行降级、改用自动选择或换成员。**
 
-- 指定成员：{runtime.get('tool') or agent.get('display_name')}（登记模型 {agent.get('model') or '未指定'}，来源 Hermes skill ai-team）
+- 指定成员：{runtime.get('tool') or agent.get('display_name')}（成员模型方案主用 {options[0]}，来源 Hermes skill ai-team）
+- 本次指定模型：`{model}`{'（人工显式切换，原主用 ' + options[0] + '）' if switched else '（成员模型方案主用模型）'}；若该模型额度耗尽或不可用，立即停止并报告，等待人工处理
 - 已生成的任务单：{brief_file}
 - 项目文件夹：{project_dir}
 - 期望产物：{out_file}
@@ -1650,7 +1766,8 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
 
 
 def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: int,
-                      extra: str = "", parents: list[str] | None = None) -> str:
+                      extra: str = "", parents: list[str] | None = None,
+                      model_override: str = "") -> str:
     """为业务卡创建某一阶段的真实 Hermes 原生任务，返回原生任务 ID。
     注意：不把业务卡根任务设为 --parent，避免原生 dependency_wait 与自动拆解互相死锁。
     """
@@ -1674,8 +1791,8 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
     if local_runtime and load_ai_team_config().get("enabled", True):
         prompt, _, _ = build_ai_team_stage_prompt(
             slug, root_id, stage_id, stage, agent, card_title, card_body,
-            meta, wd, up, idx, round_no, extra or "")
-        title = f"[{meta['issue_key']}] {stage['name']} · {agent.get('display_name') or profile_name} · {card_title[:36]}"
+            meta, wd, up, idx, round_no, extra or "", model_override=model_override)
+        title = f"[{meta['issue_key']}] {stage['name']} · {runtime.get('tool') or agent.get('display_name') or profile_name} · {card_title[:36]}"
     else:
         role_text = agent.get("role") or stage["role"]
         prompt = f"""你是游戏研发流程中的「{stage['name']}」阶段执行 Agent（{agent.get('display_name') or profile_name}）。
@@ -1718,6 +1835,11 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
     if wd:
         args += ["--workspace", "dir:" + wd]
     provider, model = split_model(agent.get("model", ""), agent.get("provider", ""))
+    if local_runtime and load_ai_team_config().get("enabled", True):
+        role = str(runtime.get("role") or AI_TEAM_ROLE_BY_STAGE[stage_id])
+        # flow_attempts.model 记录本轮真实执行模型，供界面与审计追溯切换历史
+        model = (model_override or "").strip() or role_model_options(role)[0]
+        provider = ""
     # ai-team 成员由本机 CLI / 桌面运行时按登记模型执行，模型名不属于 Hermes 的 provider 体系；
     # 保留登记值写入 flow_attempts 供界面与审计，但不传给 Hermes 原生任务。
     if not local_runtime:
@@ -1779,7 +1901,14 @@ def mark_blocked(slug: str, root_id: str, stage: str, reason: str) -> None:
     waiting = bool(policy.get("pause_on_blocked", True))
     status = "waiting_input" if waiting else "blocked"
     question = (f"「{STAGE_BY_ID.get(stage, {}).get('name', stage)}」遇到问题：{reason}\n"
-                "请补充说明后点「回复并继续」（将重试当前阶段），或点「重试当前阶段」/「退回重做」。") if waiting else ""
+                 "请补充说明后点「回复并继续」（将重试当前阶段），或点「重试当前阶段」/「退回重做」。") if waiting else ""
+    if (looks_like_quota(reason) and stage_runtime(stage)
+            and AI_TEAM_SWITCHABLE.get(AI_TEAM_ROLE_BY_STAGE.get(stage, ""))):
+        opts = role_model_options(AI_TEAM_ROLE_BY_STAGE[stage])[1:]
+        hint = ("疑似模型额度/限流问题：可点「🔄 切换模型重试」显式切换到已登记的备用模型"
+                + ("（" + "、".join(opts) + "）" if opts else "（当前未登记备用模型，请先在「Agent 与阶段 → 成员模型方案」添加）")
+                + "；工具不会自动换模型。")
+        question = (question + "\n" + hint) if waiting else hint
     with wb_connect() as c:
         c.execute("UPDATE flow_cards SET stage_status=?,blocked_reason=?,waiting_question=?,updated_at=? "
                   "WHERE board_slug=? AND root_task_id=?",
@@ -1883,6 +2012,9 @@ def flow_tick() -> None:
                     continue
                 if st in ("blocked", "archived"):
                     reason = f"Hermes 原生任务状态为 {st}，需要人工介入或重试"
+                    detail = str(nr["result"] or "")[:400]
+                    if detail:
+                        reason += "；阶段任务结果：" + detail
                     mark_blocked(slug, root_id, card["stage"], reason)
             except Exception as e:
                 reason = f"推进器异常: {type(e).__name__}: {e}"
@@ -2346,9 +2478,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parts == ["api", "ai-team", "config"]:
             cfg = load_ai_team_config()
-            for k in ("enabled", "docs_sandbox", "timeout", "codex_bin_dir", "workbuddy_model"):
+            for k in ("enabled", "docs_sandbox", "timeout", "codex_bin_dir", "workbuddy_model", "bind_stages"):
                 if k in data:
                     cfg[k] = data[k]
+            if "role_models" in data:
+                if not isinstance(data["role_models"], dict):
+                    raise ValueError("role_models 必须是对象")
+                cfg["role_models"] = normalize_role_models(data["role_models"])
+            elif "workbuddy_model" in data:
+                # 旧界面只改单个字段时，同步 workbuddy 主模型
+                wb_item = dict(cfg["role_models"].get("workbuddy") or {})
+                wb_item["model"] = str(data["workbuddy_model"] or "").strip() or AI_TEAM_DEFAULT_MODELS["workbuddy"]
+                cfg["role_models"]["workbuddy"] = wb_item
             if cfg.get("docs_sandbox") not in ("read-only", "danger-full-access"):
                 raise ValueError("docs_sandbox 仅支持 read-only 或 danger-full-access")
             if cfg.get("docs_sandbox") == "danger-full-access" and not data.get("confirm_sandbox"):
@@ -2449,6 +2590,48 @@ class Handler(BaseHTTPRequestHandler):
                 flow_event(slug, root_id, stage_id, "answered", f"人工回复：{ans[:600]}")
                 maybe_dispatch(slug, 2, "flow-answer")
                 self.json({"ok": True, "stage": stage_id, "round": new_round, "native_task_id": nid})
+                return
+            if action == "switch_model":
+                stage_id = card["stage"]
+                if stage_id not in STAGE_IDS:
+                    raise ValueError("仅四环节中的卡可以切换模型")
+                bound = stage_runtime(stage_id)
+                role = str(bound.get("role") or AI_TEAM_ROLE_BY_STAGE[stage_id])
+                if not bound:
+                    raise ValueError("本机执行通道未启用或未绑定到四环节，模型由 Hermes Profile 决定，请在「Agent 与阶段」中修改 Agent 模型")
+                if not AI_TEAM_SWITCHABLE.get(role):
+                    raise ValueError("该成员模型由 Hermes ai-team skill 的 team.py 常量锁定并带前置校验，工作台不代改 skill；请在「Agent 与阶段」查看锁定说明")
+                options = role_model_options(role)
+                model = str(data.get("model") or "").strip()
+                if model not in options or len(options) < 2:
+                    raise ValueError("只能切换到「Agent 与阶段 → 成员模型方案」里已登记的备用模型：" + "、".join(options[1:]))
+                if card["stage_status"] not in ("blocked", "waiting_input") and not card["paused"] \
+                        and not data.get("force"):
+                    raise ValueError("当前阶段仍在执行中；请等它阻塞后切换，或明确确认强制切换")
+                new_round = int(card["round"]) + 1
+                round_guard(card, new_round, bool(data.get("force")))
+                reason = str(data.get("reason") or "").strip() or "人工切换成员模型"
+                used = ""
+                last = next((a for a in reversed(flow_info(slug, root_id)["attempts"])
+                             if a["stage"] == stage_id), None)
+                if last:
+                    used = str(last.get("model") or "")
+                extra = (f"人工切换本阶段模型为 {model}" + (f"（上轮 {used}）" if used else "")
+                         + f"。原因：{reason}。上游已通过的交付物仍有效，请按本阶段职责继续执行。")
+                nid = create_stage_task(slug, dict(card), stage_id, new_round,
+                                       extra=extra, model_override=model)
+                agent = resolve_stage_agent(stage_id)
+                with wb_connect() as c:
+                    c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',round=?,"
+                              "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
+                              "paused=0,pause_reason='',updated_at=? WHERE board_slug=? AND root_task_id=?",
+                              (stage_id, new_round, nid, agent.get("id") or "default",
+                               now, slug, root_id))
+                flow_event(slug, root_id, stage_id, "model_switched",
+                           f"成员模型 {used or options[0]} → {model}（第 {new_round} 轮）: {reason[:400]}")
+                maybe_dispatch(slug, 2, "flow-switch-model")
+                self.json({"ok": True, "stage": stage_id, "round": new_round,
+                           "model": model, "native_task_id": nid})
                 return
             if action in ("approve", "return", "retry"):
                 if action == "approve":

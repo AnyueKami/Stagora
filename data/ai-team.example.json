@@ -1,7 +1,14 @@
 {
   "enabled": true,
+  "bind_stages": true,
   "docs_sandbox": "read-only",
   "timeout": 1800,
   "codex_bin_dir": "",
-  "workbuddy_model": ""
+  "workbuddy_model": "hy4.1flash",
+  "role_models": {
+    "docs": { "model": "gpt-6.3-astra", "fallbacks": [] },
+    "code": { "model": "deepseek-v4.1-flash", "fallbacks": [] },
+    "review": { "model": "opencode/hy4-flash-free", "fallbacks": [] },
+    "workbuddy": { "model": "hy4.1flash", "fallbacks": ["hy4"] }
+  }
 }
