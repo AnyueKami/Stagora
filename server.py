@@ -532,7 +532,11 @@ def empty_registry() -> dict[str, Any]:
 
 
 def load_registry(refresh_profiles: bool = False) -> dict[str, Any]:
-    """加载工程级 Agent 配置；首次使用时从 Hermes Profile 自动初始化。"""
+    """加载工程级 Agent 配置。
+
+    只有一套体系：ai-team 绑定时工程级 Agent 池就是四个本机成员，四环节分配从成员里选；
+    解绑时收敛为 Hermes Profile 池，两种模式切换不丢原有条目（存 hidden_agents）。
+    """
     with AGENTS_LOCK:
         data = None
         if AGENTS_JSON.is_file():
@@ -553,41 +557,31 @@ def load_registry(refresh_profiles: bool = False) -> dict[str, Any]:
                     "enabled": True, "updated_at": int(time.time()),
                 })
             data["stage_agents"] = {k: "default" if "default" in pnames else "" for k in STAGE_IDS}
-            AGENTS_JSON.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            return data
-        # 同步 Hermes 中真实存在的 profile 模型与 Gateway 状态
-        by_name = {p["name"]: p for p in profiles}
-        known = {a.get("id") for a in data["agents"] if isinstance(a, dict) and a.get("id")}
-        for name, p in by_name.items():
-            if name in known:
-                continue
-            prov, model = split_model(p["model"])
-            data["agents"].append({
-                "id": name, "display_name": p["display_name"] or name,
-                "hermes_profile": name, "role": p.get("role", ""),
-                "model": model, "provider": prov, "source": "hermes",
-                "enabled": True, "updated_at": int(time.time()),
-            })
-        for a in data["agents"]:
-            p = by_name.get(a.get("hermes_profile") or a.get("id"))
-            if p:
-                a["hermes_exists"] = True
-                a["gateway"] = p.get("gateway", "")
-                if not a.get("model") and p.get("model"):
-                    prov, model = split_model(p["model"])
-                    a["model"], a["provider"] = model, a.get("provider") or prov
-            elif profiles:
-                a["hermes_exists"] = False
-        stage_agents = data.setdefault("stage_agents", {})
-        for k in STAGE_IDS:
-            stage_agents.setdefault(k, "")
-            if stage_agents[k] and stage_agents[k] not in {a.get("id") for a in data["agents"]}:
-                stage_agents[k] = ""
-        if not any(stage_agents.values()) and data["agents"]:
-            first = data["agents"][0]["id"]
-            for k in STAGE_IDS:
-                stage_agents[k] = first
-            data["updated_at"] = int(time.time())
+        if not ai_team_bound():
+            # 解绑模式才同步 Hermes 中真实存在的 profile 模型与 Gateway 状态
+            by_name = {p["name"]: p for p in profiles}
+            known = {a.get("id") for a in data["agents"] if isinstance(a, dict) and a.get("id")}
+            for name, p in by_name.items():
+                if name in known:
+                    continue
+                prov, model = split_model(p["model"])
+                data["agents"].append({
+                    "id": name, "display_name": p["display_name"] or name,
+                    "hermes_profile": name, "role": p.get("role", ""),
+                    "model": model, "provider": prov, "source": "hermes",
+                    "enabled": True, "updated_at": int(time.time()),
+                })
+            for a in data["agents"]:
+                p = by_name.get(a.get("hermes_profile") or a.get("id"))
+                if p:
+                    a["hermes_exists"] = True
+                    a["gateway"] = p.get("gateway", "")
+                    if not a.get("model") and p.get("model"):
+                        prov, model = split_model(p["model"])
+                        a["model"], a["provider"] = model, a.get("provider") or prov
+                elif profiles:
+                    a["hermes_exists"] = False
+        if sync_registry_to_team(data, profiles) or not AGENTS_JSON.is_file():
             AGENTS_JSON.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         return data
 
@@ -756,16 +750,104 @@ def save_ai_team_config(cfg: dict[str, Any]) -> None:
     AI_TEAM_JSON.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def stage_runtime(stage_id: str) -> dict[str, Any]:
-    """ai-team 通道启用时，把阶段映射到本机成员运行时。
-
-    历史上依赖 data/agents.json 里的 runtime 字段，导入/扫描重建 Agent 条目时会被清掉，
-    导致「通道开着但派发回退到 Hermes 原生 profile」。这里改为按配置动态绑定，不再受配置漂移影响。
-    """
+def ai_team_bound() -> bool:
     cfg = load_ai_team_config()
-    if stage_id not in STAGE_IDS or not cfg.get("enabled", True) or not cfg.get("bind_stages", True):
+    return bool(cfg.get("enabled", True) and cfg.get("bind_stages", True))
+
+
+def team_agent_entry(role: str, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """一个 ai-team 成员 = 工程级 Agent 池里的一个 Agent。"""
+    cfg = cfg or load_ai_team_config()
+    rm = cfg["role_models"][role]
+    return {"id": role, "display_name": AI_TEAM_ROLE_LABELS[role],
+            # Hermes 协调者 profile 只是派发载体，不作为另一套可选 Agent
+            "hermes_profile": "default", "role": "", "model": rm["model"], "provider": "",
+            "source": "ai-team", "enabled": True, "switchable": rm["switchable"],
+            "fallbacks": list(rm["fallbacks"]), "updated_at": int(time.time())}
+
+
+def bound_role_for_stage(stage_id: str) -> str:
+    """环节当前实际执行的成员：由工程级四环节分配决定，不再写死常量映射。"""
+    fallback = AI_TEAM_ROLE_BY_STAGE.get(stage_id, "")
+    if not ai_team_bound():
+        return fallback
+    aid = (load_registry().get("stage_agents") or {}).get(stage_id) or ""
+    return aid if aid in AI_TEAM_ROLES else fallback
+
+
+def sync_registry_to_team(data: dict[str, Any], profiles: list[dict[str, Any]]) -> bool:
+    """把工程级 Agent 池收敛成单一体系；被移出的条目存 hidden_agents，可无损还原。"""
+    agents = [a for a in data.get("agents", []) if isinstance(a, dict) and a.get("id")]
+    hidden = {a["id"]: a for a in data.get("hidden_agents", [])
+             if isinstance(a, dict) and a.get("id")}
+    bound, changed = ai_team_bound(), False
+    if bound:
+        for a in agents:
+            if a.get("source") != "ai-team":
+                hidden[a["id"]] = a
+                changed = True
+        agents = [a for a in agents if a.get("source") == "ai-team"]
+        cfg = load_ai_team_config()
+        by_id = {a["id"]: a for a in agents}
+        ordered = []
+        for role in AI_TEAM_ROLES:
+            ent = by_id.get(role) or hidden.pop(role, None)
+            if ent is None:
+                changed = True
+            ent = dict(ent or team_agent_entry(role, cfg))
+            fresh = team_agent_entry(role, cfg)
+            for k in ("display_name", "hermes_profile", "model", "provider",
+                      "source", "switchable", "fallbacks"):
+                if ent.get(k) != fresh.get(k):
+                    ent[k] = fresh[k]
+                    changed = True
+            ent.setdefault("role", "")
+            ent.setdefault("enabled", True)
+            ordered.append(ent)
+        agents = ordered
+    else:
+        for a in agents:
+            if a.get("source") == "ai-team":
+                hidden[a["id"]] = a
+                changed = True
+        agents = [a for a in agents if a.get("source") != "ai-team"]
+        have = {a["id"] for a in agents}
+        for name in [p["name"] for p in profiles]:
+            if name in hidden and name not in have:
+                agents.append(hidden.pop(name))
+                have.add(name)
+                changed = True
+        if not agents and profiles:
+            for p in profiles:
+                prov, model = split_model(p["model"])
+                agents.append({"id": p["name"], "display_name": p["display_name"] or p["name"],
+                               "hermes_profile": p["name"], "role": p.get("role", ""),
+                               "model": model, "provider": prov, "source": "hermes",
+                               "enabled": True, "updated_at": int(time.time())})
+            changed = True
+    data["agents"] = agents
+    data["hidden_agents"] = list(hidden.values())
+    stage_agents = data.setdefault("stage_agents", {})
+    valid = {a["id"] for a in agents}
+    first = next(iter(valid), "")
+    for k in STAGE_IDS:
+        stage_agents.setdefault(k, "")
+        if stage_agents[k] in valid:
+            continue
+        stage_agents[k] = (AI_TEAM_ROLE_BY_STAGE[k] if bound and AI_TEAM_ROLE_BY_STAGE[k] in valid
+                          else first)
+        changed = True
+    if changed:
+        data["version"] = 1
+        data["updated_at"] = int(time.time())
+    return changed
+
+
+def stage_runtime(stage_id: str) -> dict[str, Any]:
+    """ai-team 通道启用时，把阶段映射到工程级四环节分配所选的本机成员。"""
+    if stage_id not in STAGE_IDS or not ai_team_bound():
         return {}
-    role = AI_TEAM_ROLE_BY_STAGE[stage_id]
+    role = bound_role_for_stage(stage_id)
     return {"kind": "ai-team", "role": role, "tool": AI_TEAM_ROLE_LABELS[role],
             "deliverable_file": STAGE_BY_ID[stage_id]["filename"]}
 
@@ -1352,7 +1434,7 @@ def flow_info(slug: str, root_id: str) -> dict[str, Any]:
     d["policy"] = load_flow_policy()
     # --- 成员模型方案：给「额度用完 → 人工切换模型」提供可操作信息 ---
     stage = d.get("stage") or ""
-    role = AI_TEAM_ROLE_BY_STAGE.get(stage, "")
+    role = bound_role_for_stage(stage)
     d["role"] = role
     d["model_switchable"] = bool(role and stage_runtime(stage) and AI_TEAM_SWITCHABLE.get(role))
     d["model_options"] = role_model_options(role) if role else []
@@ -1788,7 +1870,7 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
     """
     runtime = agent.get("runtime") or {}
     cfg = load_ai_team_config()
-    role = str(runtime.get("role") or AI_TEAM_ROLE_BY_STAGE[stage_id])
+    role = str(runtime.get("role") or bound_role_for_stage(stage_id))
     options = role_model_options(role)
     model = (model_override or "").strip() or options[0]
     switched = bool(model_override) and model != options[0]
@@ -1935,7 +2017,7 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
         args += ["--workspace", "dir:" + wd]
     provider, model = split_model(agent.get("model", ""), agent.get("provider", ""))
     if local_runtime and load_ai_team_config().get("enabled", True):
-        role = str(runtime.get("role") or AI_TEAM_ROLE_BY_STAGE[stage_id])
+        role = str(runtime.get("role") or bound_role_for_stage(stage_id))
         # flow_attempts.model 记录本轮真实执行模型，供界面与审计追溯切换历史
         model = (model_override or "").strip() or role_model_options(role)[0]
         provider = ""
@@ -2002,8 +2084,8 @@ def mark_blocked(slug: str, root_id: str, stage: str, reason: str) -> None:
     question = (f"「{STAGE_BY_ID.get(stage, {}).get('name', stage)}」遇到问题：{reason}\n"
                  "请补充说明后点「回复并继续」（将重试当前阶段），或点「重试当前阶段」/「退回重做」。") if waiting else ""
     if (looks_like_quota(reason) and stage_runtime(stage)
-            and AI_TEAM_SWITCHABLE.get(AI_TEAM_ROLE_BY_STAGE.get(stage, ""))):
-        opts = role_model_options(AI_TEAM_ROLE_BY_STAGE[stage])[1:]
+            and AI_TEAM_SWITCHABLE.get(bound_role_for_stage(stage))):
+        opts = role_model_options(bound_role_for_stage(stage))[1:]
         hint = ("疑似模型额度/限流问题：可点「🔄 切换模型重试」显式切换到已登记的备用模型"
                 + ("（" + "、".join(opts) + "）" if opts else "（当前未登记备用模型，请先在「Agent 与阶段 → 成员模型方案」添加）")
                 + "；工具不会自动换模型。")
@@ -2706,7 +2788,7 @@ class Handler(BaseHTTPRequestHandler):
                 if stage_id not in STAGE_IDS:
                     raise ValueError("仅四环节中的卡可以切换模型")
                 bound = stage_runtime(stage_id)
-                role = str(bound.get("role") or AI_TEAM_ROLE_BY_STAGE[stage_id])
+                role = str(bound.get("role") or bound_role_for_stage(stage_id))
                 if not bound:
                     raise ValueError("本机执行通道未启用或未绑定到四环节，模型由 Hermes Profile 决定，请在「Agent 与阶段」中修改 Agent 模型")
                 if not AI_TEAM_SWITCHABLE.get(role):

@@ -2,22 +2,56 @@
   "version": 1,
   "updated_at": 0,
   "stage_agents": {
-    "plan": "default",
-    "impl": "default",
-    "review": "default",
-    "verify": "default"
+    "plan": "docs",
+    "impl": "code",
+    "review": "review",
+    "verify": "workbuddy"
   },
   "agents": [
     {
-      "id": "default",
-      "display_name": "default",
+      "id": "docs",
+      "display_name": "Codex · 策划文档",
       "hermes_profile": "default",
       "role": "",
-      "model": "",
+      "model": "gpt-6.3-astra",
       "provider": "",
-      "source": "hermes",
+      "source": "ai-team",
+      "enabled": true,
+      "updated_at": 0
+    },
+    {
+      "id": "code",
+      "display_name": "Reasonix · 实施开发",
+      "hermes_profile": "default",
+      "role": "",
+      "model": "deepseek-v4.1-flash",
+      "provider": "",
+      "source": "ai-team",
+      "enabled": true,
+      "updated_at": 0
+    },
+    {
+      "id": "review",
+      "display_name": "OpenCode plan · 代码评审",
+      "hermes_profile": "default",
+      "role": "",
+      "model": "opencode/hy4-flash-free",
+      "provider": "",
+      "source": "ai-team",
+      "enabled": true,
+      "updated_at": 0
+    },
+    {
+      "id": "workbuddy",
+      "display_name": "WorkBuddy 桌面端 · 验收复核",
+      "hermes_profile": "default",
+      "role": "",
+      "model": "hy4.1flash",
+      "provider": "",
+      "source": "ai-team",
       "enabled": true,
       "updated_at": 0
     }
-  ]
+  ],
+  "hidden_agents": []
 }

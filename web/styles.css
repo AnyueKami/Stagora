@@ -416,6 +416,7 @@ code { background: var(--surface-alt); padding: 1px 5px; border-radius: 3px; fon
   animation: stagora-spin .8s linear infinite;
 }
 @keyframes stagora-spin { to { transform: rotate(360deg); } }
+.flash-outline { outline: 2px solid var(--primary); outline-offset: 4px; border-radius: 4px; }
 .modal h2 { margin: 0 0 16px; font-size: 17px; }
 .form-row { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
 .form-row label { font-size: 12px; font-weight: 600; color: var(--text-sub); }

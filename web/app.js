@@ -358,9 +358,9 @@
 
   function agentSelectHtml(stageId, sel) {
     const agents = (state.agentData?.agents || []).filter((a) => a.enabled !== false);
-    return `<select class="col-agent-select" data-stage="${esc(stageId)}" title="工程级配置：所有项目此阶段均使用该 Agent">
+    return `<select class="col-agent-select" data-stage="${esc(stageId)}" title="工程级配置：所有项目此环节都由选中的成员执行，改这里立即生效">
       <option value="">未指定</option>
-      ${agents.map((a) => `<option value="${esc(a.id)}"${a.id === sel ? " selected" : ""}>${esc(a.display_name || a.id)}</option>`).join("")}
+      ${agents.map((a) => `<option value="${esc(a.id)}" title="${esc(a.display_name || a.id)}${a.model ? " · 主用 " + esc(a.model) : ""}"${a.id === sel ? " selected" : ""}>${esc((a.display_name || a.id).split(" · ")[0])}</option>`).join("")}
     </select>`;
   }
 
@@ -420,7 +420,7 @@
           body: JSON.stringify({ stage_agents: { [el.dataset.stage]: el.value } }),
         });
         state.agentData.stage_agents[el.dataset.stage] = el.value;
-        toast(`已更新「${stageName(el.dataset.stage)}」的工程级 Agent（所有项目生效）`);
+        toast(`已更新「${stageName(el.dataset.stage)}」的执行成员（所有项目生效）`);
         renderAgentPage();
       } catch (e) { toast(e.message, true); loadAgentConfig().catch(() => {}); }
     }));
@@ -1288,8 +1288,8 @@
 
     $("#agent-page").innerHTML = `
       <div class="callout"><div class="callout-text">
-        <b>Agent 配置是工程级的</b>：保存在 <code>${esc(d.registry_path)}</code>，Hermes 下所有项目共用同一套 Agent 池和四环节分配。<br/>
-        改这里的下拉、或直接在看板顶部列头选人，都会写入同一份配置；每个 Agent 的 Hermes Profile 与模型也在这里维护。
+        <b>只有一套工程级 Agent 体系</b>：Agent 池就是下面「⚡ 本机执行通道」里配好的四个成员，模型方案保存在 <code>data/ai-team.json</code>，四环节分配保存在 <code>${esc(d.registry_path)}</code>；<b>所有项目共用</b>。<br/>
+        看板列头的四个下拉、这里的「四环节成员分配」改的是同一份配置，选中的成员就是该环节真正执行的人；模型改「🎛 成员模型方案」。
         ${d.scan?.refreshing ? `<div class="field-note" style="margin-top:6px">⏳ 本机 Agent / 技能清单正在后台刷新，不影响看板操作，完成时会有提示并自动更新。</div>` : ""}
         ${d.scan?.error ? `<div class="field-note" style="margin-top:6px;color:#b42318">⚠ 上次后台扫描异常：${esc(d.scan.error)}（可再点一次「扫描本机并同步 Profile」）</div>` : ""}
       </div></div>
@@ -1315,7 +1315,7 @@
           <label class="radio-row" style="font-size:12px"><input id="at-bind" type="checkbox"${at.bind_stages ? " checked" : ""}/> 四环节绑定本机成员</label>
           <button class="btn btn-mini" id="at-save" type="button">保存通道设置（含成员模型方案）</button>
         </div>
-        <div class="agent-section-head" style="margin-top:14px"><h3>🎛 成员模型方案</h3><span class="muted">主用模型 + 备用模型（逗号分隔）· 只写本机配置</span></div>
+        <div class="agent-section-head" id="at-model-plan" style="margin-top:14px"><h3>🎛 成员模型方案（工程级 Agent 池）</h3><span class="muted">主用模型 + 备用模型（逗号分隔）· 只写本机配置</span></div>
         <div class="field-note" style="margin-bottom:10px">额度用完或限流时，工具<b>不会自动换模型</b>：会停住并在卡片详情提示「🔄 切换模型重试」，由你从下面登记的备用模型里显式选一个，只影响当前这张卡的当前环节。<code>code</code>/<code>review</code> 的模型由 Hermes ai-team skill 的 <code>team.py</code> 常量锁定，工作台不代改该文件，因此不支持切换。</div>
         <div class="agent-assign-grid">
           ${(at.members || []).map((m) => `<div class="form-row"><label>${esc(m.label)}</label>
@@ -1327,8 +1327,8 @@
       </div>
 
       <div class="agent-section">
-        <div class="agent-section-head"><h2>🎯 四环节固定分配（全局）</h2><span class="muted">每个环节由 1 个 Agent 负责</span></div>
-        ${at.bound ? `<div class="field-note" style="margin-bottom:8px">ℹ 本机执行通道已绑定时，这里选的 Agent 是 Hermes 协调者 Profile，四环节的实际执行由上面的 ai-team 成员承担；解绑后才会按这里的 Agent 模型直接派发。</div>` : ""}
+        <div class="agent-section-head"><h2>🎯 四环节成员分配（全局）</h2><span class="muted">每个环节从工程级 Agent 池里选 1 个成员</span></div>
+        <div class="field-note" style="margin-bottom:8px">选中的成员就是<b>该环节的实际执行者</b>：任务单、协调提示词与 runner 都会跟着换成这个成员及其模型方案；改完所有项目立即生效。${at.bound ? "" : " ⚠ 本机执行通道未绑定，当前回退为 Hermes Profile 派发。"}</div>
         <div class="agent-assign-grid">
           ${st.map((s) => `<div class="form-row"><label for="sa-${esc(s.id)}">${esc(s.name)}</label>
             <select id="sa-${esc(s.id)}" class="select" title="${esc(curLabel(sa[s.id] || ""))}">${stageOpts(sa[s.id] || "")}</select>
@@ -1338,38 +1338,43 @@
           <span class="muted" style="align-self:center">↳ 与看板顶部列头实时同步</span></div>
       </div>
 
-      <div class="agent-section">
-        <div class="agent-section-head"><h2>🔍 本机已装 Agent</h2>
-          <button class="btn btn-subtle" id="ag-discover" type="button">扫描本机已安装 Agent / 同步 Profile</button></div>
-        <div class="field-note" style="margin-bottom:10px">Hermes 官方支持把本机 Claude Code / Codex / Cursor / OpenClaw 的配置导入为可调度 Profile；扫描后点「预览导入」或「导入到 Hermes」，再在下方 Agent 池中设置模型与阶段归属。也可以把这段说明发给你的 AI，让它按模板批量配置。</div>
+      <details class="advanced-box" style="margin-bottom:14px">
+        <summary>高级：Hermes Profile 回退通道（扫描本机已安装 Agent / 导入配置）</summary>
+        <div class="field-note" style="margin:10px 0">正常使用时只用上面这套成员体系；这里的东西只在上面「四环节绑定本机成员」关闭后，回退为 Hermes 原生 Profile 派发时才用得到。扫描、导入、新建 Agent 不影响当前的成员池。</div>
         <div class="discover-list" id="discover-list">${state.installed.length ? state.installed.map((it) => `
           <div class="discover-row">
             <div><strong>${esc(it.label)}</strong> <span class="tag ${it.imported ? "tag-green" : ""}">${it.imported ? "已接入" : "检测到"}</span>
               <div class="muted" style="font-size:11px">${esc(it.description)} · <code>${esc(it.path)}</code></div></div>
             <div class="discover-actions">
               ${!it.imported && it.command ? `<button class="btn btn-mini" data-preview-import="${esc(it.kind)}" type="button">预览导入</button>
-                <button class="btn btn-mini" data-do-import="${esc(it.kind)}" type="button">导入到 Hermes</button>` : `<span class="muted" style="font-size:11px">${it.imported ? "已自动同步到工程级 Agent 池" : "手动登记模型端点"}</span>`}
+                <button class="btn btn-mini" data-do-import="${esc(it.kind)}" type="button">导入到 Hermes</button>` : `<span class="muted" style="font-size:11px">${it.imported ? "已同步为 Hermes Profile" : "手动登记模型端点"}</span>`}
             </div>
           </div>`).join("") : `<button class="btn btn-subtle" id="ag-discover-inline" type="button">点击扫描本机已安装 Agent</button>`}</div>
-      </div>
+        <div class="agent-section-actions" style="margin-top:10px">
+          <button class="btn btn-subtle" id="ag-discover" type="button">扫描本机已安装 Agent / 同步 Profile</button>
+          <button class="btn btn-mini" id="ag-template" type="button">给 AI 的配置模板</button>
+          <button class="btn btn-mini" id="ag-import" type="button">导入配置 JSON</button>
+          <a class="btn btn-mini" href="/api/agents/export" download>导出配置</a>
+          <button class="btn btn-mini" id="ag-new" type="button">＋ 新建 Agent</button>
+        </div>
+      </details>
 
       <div class="agent-section">
         <div class="agent-section-head"><h2>🤖 工程级 Agent 池（${agents.length}）</h2>
-          <div><button class="btn btn-mini" id="ag-template" type="button">给 AI 的配置模板</button>
-            <button class="btn btn-mini" id="ag-import" type="button">导入配置 JSON</button>
-            <a class="btn btn-mini" href="/api/agents/export" download>导出配置</a>
-            <button class="btn btn-subtle" id="ag-new" type="button">＋ 新建 Agent</button></div></div>
+          <span class="muted">所有项目共用 · 模型在「🎛 成员模型方案」里改</span></div>
         <div class="agent-cards">
           ${agents.map((a) => `
             <div class="agent-card${a.enabled === false ? " agent-disabled" : ""}">
               <div class="agent-card-top">
                 <div class="agent-avatar">${esc((a.display_name || a.id).slice(0, 1).toUpperCase())}</div>
                 <div><div class="agent-name">${esc(a.display_name || a.id)}</div>
-                  <div class="agent-sub">${esc(a.id)} · Hermes Profile: ${esc(a.hermes_profile || a.id)}${a.hermes_exists === false ? " <span class='tag tag-red'>Profile 不存在</span>" : ""}</div></div>
-                <button class="btn btn-mini ag-edit" data-agent="${esc(a.id)}" type="button">编辑模型与职责</button>
+                  <div class="agent-sub">${esc(a.id)} · ${a.source === "ai-team" ? "本机执行通道成员" : "Hermes Profile: " + esc(a.hermes_profile || a.id)}${a.hermes_exists === false ? " <span class='tag tag-red'>Profile 不存在</span>" : ""}</div></div>
+                <button class="btn btn-mini ag-model" type="button">🎛 改模型方案</button>
               </div>
               <div class="agent-model">模型：<code>${esc(a.provider ? a.provider + "/" : "")}${esc(a.model || "Profile 默认")}</code>
-                ${a.source ? `<span class="tag">${esc(a.source)}</span>` : ""}</div>
+                ${a.source ? `<span class="tag">${esc(a.source)}</span>` : ""}
+                ${(a.fallbacks || []).length ? `<span class="muted" style="font-size:11px">备用：${esc(a.fallbacks.join(" / "))}</span>` : ""}
+                ${a.switchable === false ? `<span class="tag tag-orange">🔒 模型由 skill 锁定</span>` : ""}</div>
               ${a.runtime ? `<div class="agent-runtime">
                 <span class="tag tag-blue">${esc(a.runtime.kind === "desktop" ? "桌面端" : "本机 CLI")}</span>
                 <b>${esc(a.runtime.tool || "")}</b>
@@ -1461,6 +1466,13 @@
     $$("[data-do-import]").forEach((b) => b.addEventListener("click", () => runImport(b.dataset.doImport, false)));
     $("#ag-new").addEventListener("click", () => showAgentEditor());
     $$(".ag-edit").forEach((b) => b.addEventListener("click", () => showAgentEditor(b.dataset.agent)));
+    $$(".ag-model").forEach((b) => b.addEventListener("click", () => {
+      const el = $("#at-model-plan");
+      if (!el) return;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.classList.add("flash-outline");
+      setTimeout(() => el.classList.remove("flash-outline"), 1800);
+    }));
     $$(".ag-sync").forEach((b) => b.addEventListener("click", async () => {
       try {
         const r = await api(`/api/agents/${encodeURIComponent(b.dataset.agent)}/sync-credentials`, { method: "POST", body: "{}" });
@@ -1518,6 +1530,8 @@
       try {
         const r = await api("/api/ai-team/config", { method: "POST", body: JSON.stringify(payload) });
         state.aiTeam = r.status;
+        // 启停绑定会切换工程级 Agent 池（成员 ↔ Hermes Profile），保存后立刻重新拉取
+        await loadAgentConfig();
         renderAgentPage();
         toast("本机执行通道设置已保存");
       } catch (e) { toast(e.message, true); }

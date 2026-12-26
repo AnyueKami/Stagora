@@ -73,11 +73,13 @@ def main() -> int:
             check(f"接口 {path}", False, str(e))
 
     # 2. 零 Agent 不能启动（隔离注册表与 Profile 列表做单元验证）
-    orig_reg, orig_list = server.AGENTS_JSON, server.list_agents
+    orig_reg, orig_list, orig_bound = server.AGENTS_JSON, server.list_agents, server.ai_team_bound
     server.AGENTS_JSON = server.TMP_DIR / "empty-agents-smoke.json"
     server.AGENTS_JSON.write_text(json.dumps({"version": 1, "stage_agents": {k: "" for k in server.STAGE_IDS}, "agents": []}),
                                   encoding="utf-8")
     server.list_agents = lambda *a, **kw: []
+    # 绑定 ai-team 时成员池按配置自动补齐，不会为空；零 Agent 拦截在解绑回退通道验证
+    server.ai_team_bound = lambda: False
     try:
         server.resolve_stage_agent("plan")
         check("零 Agent 拦截", False, "未抛错")
@@ -86,6 +88,7 @@ def main() -> int:
     finally:
         server.AGENTS_JSON = orig_reg
         server.list_agents = orig_list
+        server.ai_team_bound = orig_bound
         (server.TMP_DIR / "empty-agents-smoke.json").unlink(missing_ok=True)
 
     # 3. 无项目无法建卡
@@ -174,6 +177,50 @@ def main() -> int:
         bf.unlink(missing_ok=True)
     except Exception as e:
         check("任务单与 runner 注入指定模型", False, str(e)[:120])
+
+    # 8c. 单一 Agent 体系：工程级池 = ai-team 成员，四环节分配可选且真的生效
+    _, ag = req("/api/agents")
+    pool = ag.get("agents") or []
+    sa = ag.get("stage_agents") or {}
+    check("工程级 Agent 池为单一成员体系",
+          len(pool) == 4 and all(a.get("source") == "ai-team" for a in pool)
+          and set(sa.values()) <= {a["id"] for a in pool},
+          ",".join(a.get("id", "") for a in pool))
+    original = sa.get("plan")
+    try:
+        code, _ = req("/api/stage-agents", {"stage_agents": {"plan": "workbuddy"}}, method="PATCH")
+        rt = server.stage_runtime("plan")
+        a = server.resolve_stage_agent("plan")
+        p, bf, _ = server.build_ai_team_stage_prompt(
+            board, "wb_pool_smoke", "plan", server.STAGE_BY_ID["plan"], a,
+            "成员池自检", "", {"issue_key": "SMOKE-2"}, "", [], 0, 1, "")
+        brief = bf.read_text(encoding="utf-8")
+        check("四环节分配所选成员真实生效",
+              code == 200 and rt.get("role") == "workbuddy"
+              and "--role workbuddy" in p and "指定成员：WorkBuddy 桌面端 · 验收复核" in p
+              and (rm.get("workbuddy", {}).get("model") or "") in brief)
+        bf.unlink(missing_ok=True)
+    except Exception as e:
+        check("四环节分配所选成员真实生效", False, str(e)[:120])
+    finally:
+        if original:
+            req("/api/stage-agents", {"stage_agents": {"plan": original}}, method="PATCH")
+    # 解绑/绑定切换不丢条目（只在内存里验证，不写本机配置）
+    data = json.loads((ROOT / "data/agents.json").read_text(encoding="utf-8"))
+    ob = server.ai_team_bound
+    try:
+        server.ai_team_bound = lambda: False
+        server.sync_registry_to_team(data, server.list_agents())
+        unb = [x["id"] for x in data["agents"]]
+        server.ai_team_bound = lambda: True
+        server.sync_registry_to_team(data, server.list_agents())
+        reb = [x["id"] for x in data["agents"]]
+        check("通道开关可逆还原条目",
+              "default" in unb and len(reb) == 4
+              and all(x.get("source") == "ai-team" for x in data["agents"]),
+              "解绑=" + ",".join(unb))
+    finally:
+        server.ai_team_bound = ob
 
     # 9. 项目归档移除与恢复（只读检查，不改动任何本机看板）
     code, d = req("/api/archived-boards")
