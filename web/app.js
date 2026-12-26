@@ -227,14 +227,16 @@
     $("#m-cancel").addEventListener("click", hideModal);
     $("#m-submit").addEventListener("click", async () => {
       try {
-        await api(`/api/boards/${encodeURIComponent(slug)}/archive`, {
-          method: "POST", body: JSON.stringify({}),
-        });
+        if (!await withModalBusy("正在归档项目，请稍候…", async () => {
+          await api(`/api/boards/${encodeURIComponent(slug)}/archive`, {
+            method: "POST", body: JSON.stringify({}),
+          });
+          await loadBoards().catch(() => {});
+          renderProjectHeader();
+          loadIssues().catch(() => {});
+        })) return;
         hideModal();
         toast(`已移除「${b.name}」，数据归档保留，可在「已归档项目」恢复`);
-        await loadBoards();
-        renderProjectHeader();
-        loadIssues();
       } catch (e) { toast(e.message, true); }
     });
   }
@@ -257,14 +259,16 @@
     $("#m-close").addEventListener("click", hideModal);
     $$("[data-restore]").forEach((el) => el.addEventListener("click", async () => {
       try {
-        await api(`/api/boards/${encodeURIComponent(el.dataset.restore)}/restore`, {
-          method: "POST", body: JSON.stringify({}),
-        });
+        if (!await withModalBusy("正在恢复项目，请稍候…", async () => {
+          await api(`/api/boards/${encodeURIComponent(el.dataset.restore)}/restore`, {
+            method: "POST", body: JSON.stringify({}),
+          });
+          await loadBoards().catch(() => {});
+          renderProjectHeader();
+          loadIssues().catch(() => {});
+        })) return;
         hideModal();
         toast("已恢复项目，数据回到左侧列表");
-        await loadBoards();
-        renderProjectHeader();
-        loadIssues();
       } catch (e) { toast(e.message, true); }
     }));
   }
@@ -1021,6 +1025,27 @@
   function showModal(html) { $("#modal").innerHTML = html; $("#modal-backdrop").classList.add("open"); }
   function hideModal() { $("#modal-backdrop").classList.remove("open"); }
 
+  // 耗时操作：弹窗中央转圈 + 期间禁止重复点击/点遮罩关闭，逻辑处理完圈消失
+  async function withModalBusy(text, fn) {
+    const modal = $("#modal"), backdrop = $("#modal-backdrop");
+    if (backdrop.classList.contains("busy")) return false;
+    const buttons = $$("button", modal).map((el) => ({ el, was: el.disabled }));
+    buttons.forEach(({ el }) => { el.disabled = true; });
+    backdrop.classList.add("busy");
+    const veil = document.createElement("div");
+    veil.className = "modal-busy";
+    veil.innerHTML = `<div class="busy-box"><span class="spin"></span><span>${esc(text)}</span></div>`;
+    modal.appendChild(veil);
+    try {
+      await fn();
+      return true;
+    } finally {
+      veil.remove();
+      backdrop.classList.remove("busy");
+      buttons.forEach(({ el, was }) => { el.disabled = was; });
+    }
+  }
+
   function showCreateIssue() {
     const board = state.boards.find((b) => b.slug === state.slug);
     const sa = state.agentData?.stage_agents || {};
@@ -1688,8 +1713,12 @@
       if (state.tab === "verify") renderVerify();
     }));
     $("#drawer-backdrop").addEventListener("click", closeDrawer);
-    $("#modal-backdrop").addEventListener("click", (e) => { if (e.target.id === "modal-backdrop") hideModal(); });
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape") { hideModal(); closeDrawer(); } });
+    $("#modal-backdrop").addEventListener("click", (e) => {
+      if (e.target.id === "modal-backdrop" && !$("#modal-backdrop").classList.contains("busy")) hideModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !$("#modal-backdrop").classList.contains("busy")) { hideModal(); closeDrawer(); }
+    });
   }
 
   async function boot() {
