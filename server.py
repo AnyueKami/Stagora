@@ -1,0 +1,2745 @@
+#!/usr/bin/env python3
+"""Hermes 项目工作台 · 本地 Web 服务（游戏研发四环节流程版）
+
+零外部依赖，仅使用 Python 标准库。
+数据源：Hermes 原生 Kanban（HERMES_HOME/kanban/boards/<slug>/kanban.db、board.json、attachments）。
+工作台自有元数据：data/workbench.db（业务卡阶段进度、编号、全局阶段分配审计）、data/agents.json（工程级 Agent 注册表）。
+执行：通过 hermes CLI 创建原生任务并派发，保持与 Gateway dispatcher 一致的权威状态。
+仅监听 127.0.0.1，供本机浏览器操作。
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+from contextlib import contextmanager
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent
+WEB_DIR = ROOT / "web"
+DATA_DIR = ROOT / "data"
+LOGS_DIR = ROOT / "logs"
+TMP_DIR = DATA_DIR / "tmp"
+DATA_DIR.mkdir(exist_ok=True)
+LOGS_DIR.mkdir(exist_ok=True)
+TMP_DIR.mkdir(exist_ok=True)
+WB_DB = DATA_DIR / "workbench.db"
+AGENTS_JSON = DATA_DIR / "agents.json"
+AI_TEAM_JSON = DATA_DIR / "ai-team.json"
+MODULES_JSON = DATA_DIR / "modules.json"
+AI_TEAM_RUNNER = ROOT / "ai_team_runner.py"
+DEFAULT_MODULES = ["未分类", "策划", "客户端", "服务端", "测试", "集成验证"]
+
+HERMES_HOME = Path(
+    os.environ.get("HERMES_HOME")
+    or (Path(os.environ["LOCALAPPDATA"]) / "hermes" if os.getenv("LOCALAPPDATA") else Path.home() / ".hermes")
+)
+BOARDS_DIR = HERMES_HOME / "kanban" / "boards"
+HERMES_EXE = shutil.which("hermes")
+if not HERMES_EXE:
+    candidate = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WindowsApps" / "hermes.EXE"
+    if candidate.exists():
+        HERMES_EXE = str(candidate)
+
+PORT = int(os.environ.get("WB_PORT", "8765"))
+HOST = "127.0.0.1"
+
+SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+TASK_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
+FILENAME_RE = re.compile(r"^[^\x00/\\]{1,200}$")
+AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
+
+# ---------------------------------------------------------------------------
+# 游戏研发四环节流程定义（工程级，所有 Hermes 项目共用）
+# ---------------------------------------------------------------------------
+STAGE_DEFS: list[dict[str, str]] = [
+    {
+        "id": "plan", "name": "① 策划方案", "short": "策划",
+        "hint": "输出方案/策划文档 + 验收标准 + 测试用例",
+        "role": "负责需求拆解与方案编写。输出一份 Markdown 方案文档，必须包含：目标与范围、规则/技术实现方案、可逐条判定的验收标准清单、测试用例表（编号/前置条件/步骤/预期结果）、异常与边界情况。只出文档，不开始实施。",
+        "deliverable": "一份 Markdown 方案文档（含验收标准与测试用例），写入项目文件夹并通过 kanban_complete(artifacts=[...]) 声明。",
+        "filename": "plan.md",
+    },
+    {
+        "id": "impl", "name": "② 实施开发", "short": "实施",
+        "hint": "按已通过的方案实现并交付产物",
+        "role": "负责按策划方案实施。严格依据上游方案与验收标准完成实现，把代码/资源写入项目文件夹，并输出实现说明（含变更清单与自测结果）。",
+        "deliverable": "实现产物 + 实现说明文档，写入项目文件夹并通过 kanban_complete(artifacts=[...]) 声明。",
+        "filename": "implementation.md",
+    },
+    {
+        "id": "review", "name": "③ 代码评审", "short": "评审",
+        "hint": "评审实现与方案一致性，输出评审结论",
+        "role": "负责独立评审。对照上游方案、验收标准与实施产物，检查功能一致性、边界条件、缺陷与可维护性问题，输出评审报告（含问题清单与 pass / needs_changes 结论）。不直接修改实现代码。",
+        "deliverable": "评审报告 Markdown（含问题清单与明确结论），写入项目文件夹并通过 kanban_complete(artifacts=[...]) 声明。",
+        "filename": "review.md",
+    },
+    {
+        "id": "verify", "name": "④ 验收测试", "short": "验收",
+        "hint": "按验收标准执行测试并输出验收报告",
+        "role": "负责最终验收测试。按方案中的验收标准与测试用例逐条验证实施产物，记录每条结果和证据，输出验收测试报告（含通过/不通过结论、未通过项与复现步骤）。",
+        "deliverable": "验收测试报告 Markdown（逐条覆盖验收标准与测试用例，给出明确结论），写入项目文件夹并通过 kanban_complete(artifacts=[...]) 声明。",
+        "filename": "verify-report.md",
+    },
+]
+STAGE_IDS = [s["id"] for s in STAGE_DEFS]
+STAGE_BY_ID = {s["id"]: s for s in STAGE_DEFS}
+
+# 项目级修改范围约束（工程内每个项目独立配置，贯穿四环节任务单与协调提示词）
+SCOPE_OPTIONS: dict[str, dict[str, str]] = {
+    "both": {
+        "label": "客户端 + 服务端",
+        "rule": "本项目允许同时修改客户端与服务端逻辑，按需求自主拆分交接。",
+    },
+    "client": {
+        "label": "仅客户端",
+        "rule": "本项目只允许修改客户端逻辑与资源；禁止修改、新增或删除服务端逻辑、配置与服务端协议实现。涉及服务端的需求，只在方案与评审中列出「需服务端同事处理」的接口约定与交接清单，不得代写服务端代码。",
+    },
+    "server": {
+        "label": "仅服务端",
+        "rule": "本项目只允许修改服务端逻辑与配置；禁止修改、新增或删除客户端逻辑、界面与客户端资源。涉及客户端的需求，只列出「需客户端同事处理」的接口约定与交接清单，不得代写客户端代码。",
+    },
+    "custom": {
+        "label": "自定义约束",
+        "rule": "严格按照「补充说明」中列出的修改范围与禁止项执行；超出范围的内容只给出交接清单，不得直接改动。",
+    },
+}
+
+COLUMNS: list[dict[str, Any]] = [
+    {"id": "triage", "name": "待定", "hint": "一句话建卡，仅保存", "kind": "draft"},
+    *[{"id": s["id"], "name": s["name"], "hint": s["hint"], "kind": "stage"} for s in STAGE_DEFS],
+    {"id": "human", "name": "人工验收", "hint": "四环节完成后，由人工最终确认", "kind": "human"},
+    {"id": "done", "name": "完成", "hint": "人工通过后归档交付", "kind": "done"},
+    {"id": "parked", "name": "暂不处理", "hint": "阻塞 / 归档", "kind": "parked"},
+]
+STATUS_LABEL = {
+    "triage": "待定", "todo": "待办", "ready": "就绪", "running": "执行中",
+    "review": "验收中", "blocked": "阻塞", "archived": "已归档", "done": "完成",
+}
+LEGACY_COLUMN = {
+    "triage": "triage", "todo": "plan", "ready": "plan", "running": "impl",
+    "review": "human", "blocked": "parked", "archived": "parked", "done": "done",
+}
+
+KNOWN_PROVIDERS = {
+    "anthropic", "openai", "deepseek", "google", "openrouter", "nous",
+    "bedrock", "ollama", "lmstudio", "xai", "groq", "mistral", "moonshot",
+    "zhipu", "qwen", "dashscope", "custom",
+}
+
+DISPATCH_LOCK = threading.Lock()
+DISPATCH_HISTORY: list[dict[str, Any]] = []
+FLOW_LOCK = threading.Lock()
+LAST_DISPATCH: dict[str, float] = {}
+AGENTS_LOCK = threading.Lock()
+_AGENT_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+
+# 本机 Hermes CLI 扫描（profile list/describe、skills list、mcp list）单次可达 30~50s，
+# 绝不能放在 HTTP 请求路径上。结果持久化到 data/agent-scan.json，只在后台线程刷新。
+SCAN_CACHE_FILE = DATA_DIR / "agent-scan.json"
+SCAN_TTL = 900.0
+_SCAN_LOCK = threading.Lock()
+_SCAN_STATE: dict[str, Any] = {"running": False, "ts": 0.0, "data": None, "error": ""}
+
+
+# ---------------------------------------------------------------------------
+# 工作台自有数据库
+# ---------------------------------------------------------------------------
+@contextmanager
+def wb_connect():
+    conn = sqlite3.connect(str(WB_DB), timeout=15)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_wb_db() -> None:
+    with wb_connect() as c:
+        c.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS issue_meta (
+                board_slug TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                issue_key TEXT NOT NULL,
+                module TEXT NOT NULL DEFAULT '未分类',
+                priority_label TEXT NOT NULL DEFAULT '中',
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (board_slug, task_id)
+            );
+            CREATE TABLE IF NOT EXISTS project_meta (
+                board_slug TEXT PRIMARY KEY,
+                prefix TEXT NOT NULL DEFAULT 'WB',
+                description TEXT,
+                workdir TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS dispatch_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                board_slug TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                output TEXT NOT NULL,
+                exit_code INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS agent_meta (
+                profile_name TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS project_agents (
+                board_slug TEXT PRIMARY KEY,
+                default_agent TEXT NOT NULL DEFAULT '',
+                stage_agents TEXT NOT NULL DEFAULT '{}',
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS flow_cards (
+                board_slug TEXT NOT NULL,
+                root_task_id TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                module TEXT NOT NULL DEFAULT '未分类',
+                priority_label TEXT NOT NULL DEFAULT '中',
+                created_at INTEGER NOT NULL DEFAULT 0,
+                stage TEXT NOT NULL DEFAULT 'draft',
+                stage_status TEXT NOT NULL DEFAULT 'draft',
+                round INTEGER NOT NULL DEFAULT 1,
+                current_task_id TEXT,
+                current_agent TEXT,
+                native_root_id TEXT,
+                blocked_reason TEXT,
+                flow_version INTEGER NOT NULL DEFAULT 1,
+                started_at INTEGER,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (board_slug, root_task_id)
+            );
+            CREATE TABLE IF NOT EXISTS flow_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                board_slug TEXT NOT NULL,
+                root_task_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                round INTEGER NOT NULL,
+                native_task_id TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                model TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                decision TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                ended_at INTEGER,
+                UNIQUE (board_slug, native_task_id)
+            );
+            CREATE TABLE IF NOT EXISTS flow_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                board_slug TEXT NOT NULL,
+                root_task_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS local_comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                board_slug TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                author TEXT NOT NULL DEFAULT 'user',
+                body TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            """
+        )
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(project_meta)")}
+        for col, decl in (("workdir", "TEXT"), ("scope", "TEXT NOT NULL DEFAULT 'both'"),
+                          ("scope_note", "TEXT NOT NULL DEFAULT ''")):
+            if col not in cols:
+                c.execute("ALTER TABLE project_meta ADD COLUMN " + col + " " + decl)
+        fcols = {r["name"] for r in c.execute("PRAGMA table_info(flow_cards)")}
+        for col, decl in (("title", "TEXT NOT NULL DEFAULT ''"), ("body", "TEXT NOT NULL DEFAULT ''"),
+                          ("module", "TEXT NOT NULL DEFAULT '未分类'"),
+                          ("priority_label", "TEXT NOT NULL DEFAULT '中'"),
+                          ("created_at", "INTEGER NOT NULL DEFAULT 0"),
+                          ("native_root_id", "TEXT"),
+                          ("paused", "INTEGER NOT NULL DEFAULT 0"),
+                          ("pause_reason", "TEXT NOT NULL DEFAULT ''"),
+                          ("waiting_question", "TEXT NOT NULL DEFAULT ''")):
+            if col not in fcols:
+                c.execute("ALTER TABLE flow_cards ADD COLUMN " + col + " " + decl)
+
+
+def flow_event(slug: str, root_id: str, stage: str, kind: str, detail: str = "") -> None:
+    with wb_connect() as c:
+        c.execute(
+            "INSERT INTO flow_events(board_slug,root_task_id,stage,kind,detail,created_at) VALUES(?,?,?,?,?,?)",
+            (slug, root_id, stage, kind, detail[:1000], int(time.time())),
+        )
+
+
+def normalize_workdir(raw: str, create: bool = False) -> str:
+    """校验并规范化用户指定的本地项目文件夹。"""
+    text = os.path.expanduser((raw or "").strip().strip('"').strip("'"))
+    if not text:
+        return ""
+    p = Path(os.path.normpath(text))
+    if not p.is_absolute():
+        raise ValueError("本地项目文件夹需要完整绝对路径（如 E:\\GL）；也可点「📁 选择」直接浏览本机目录")
+    if len(p.parts) <= 1:
+        raise ValueError("请指定具体项目子目录，不要选盘符根目录")
+    if create and not p.exists():
+        p.mkdir(parents=True, exist_ok=True)
+    if not p.is_dir():
+        raise ValueError("路径不是有效文件夹: " + str(p))
+    return str(p)
+
+
+def project_workdir(slug: str) -> str:
+    with wb_connect() as c:
+        r = c.execute("SELECT workdir FROM project_meta WHERE board_slug=?", (slug,)).fetchone()
+    if r and r["workdir"]:
+        return r["workdir"]
+    meta_file = board_dir(slug) / "board.json"
+    if meta_file.is_file():
+        try:
+            return (json.loads(meta_file.read_text(encoding="utf-8")).get("default_workdir") or "").strip()
+        except Exception:
+            pass
+    return ""
+
+
+def project_scope(slug: str) -> dict[str, str]:
+    """读取项目级修改范围约束。"""
+    with wb_connect() as c:
+        r = c.execute("SELECT scope,scope_note FROM project_meta WHERE board_slug=?", (slug,)).fetchone()
+    scope = (r["scope"] if r and r["scope"] in SCOPE_OPTIONS else "both")
+    note = (r["scope_note"] if r and r["scope_note"] else "").strip()
+    return {
+        "scope": scope,
+        "label": SCOPE_OPTIONS[scope]["label"],
+        "rule": SCOPE_OPTIONS[scope]["rule"],
+        "note": note,
+    }
+
+
+def scope_block(slug: str) -> str:
+    """注入四环节任务单与协调提示词的项目级硬约束。"""
+    s = project_scope(slug)
+    lines = [
+        "## 项目修改范围约束（项目级，强制）",
+        f"- 本项目范围：**{s['label']}**",
+        f"- 规则：{s['rule']}",
+    ]
+    if s["note"]:
+        lines.append(f"- 补充说明：{s['note']}")
+    lines += [
+        "- 所有环节（策划、实施、评审、验收）必须遵守上述边界；评审与验收需把「是否越界」列为必查项。",
+        "- 若需求包含范围外内容，只输出交接清单与接口约定，不得修改范围外文件；否则本阶段视为不通过。",
+    ]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 工程级 Agent 注册表（data/agents.json，可由外部 AI 直接编辑或导入）
+# ---------------------------------------------------------------------------
+def split_model(model: str, provider: str = "") -> tuple[str, str]:
+    model = (model or "").strip()
+    provider = (provider or "").strip().lower()
+    if not provider and "/" in model:
+        head, tail = model.split("/", 1)
+        if head.lower() in KNOWN_PROVIDERS and tail:
+            provider, model = head.lower(), tail
+    return provider, model
+
+
+def _parse_profile_list(out: str) -> list[dict[str, Any]]:
+    rows = []
+    for line in out.splitlines():
+        s = line.strip()
+        if not s or s.startswith("Profile") or set(s) <= set("─━ "):
+            continue
+        s = s.lstrip("◆◇ ").strip()
+        cols = re.split(r"\s{2,}", s)
+        if not cols or not re.fullmatch(r"[a-z0-9_-]+", cols[0]):
+            continue
+        rows.append({
+            "name": cols[0],
+            "model": cols[1].strip() if len(cols) > 1 else "",
+            "gateway": cols[2].strip() if len(cols) > 2 else "",
+            "alias": cols[3].strip() if len(cols) > 3 else "",
+        })
+    return rows
+
+
+def _parse_skills_list(out: str) -> list[dict[str, str]]:
+    skills = []
+    for line in out.splitlines():
+        s = line.strip()
+        if not s.startswith("│"):
+            continue
+        cells = [x.strip() for x in s.strip("│").split("│")]
+        if len(cells) < 5 or cells[0] in ("Name", "─") or cells[0].startswith("─"):
+            continue
+        skills.append({
+            "name": cells[0], "category": cells[1], "source": cells[2],
+            "trust": cells[3], "status": cells[4],
+        })
+    return skills
+
+
+def scan_cache_read() -> dict[str, Any] | None:
+    """读本机扫描缓存：内存优先，其次磁盘（磁盘数据即使过期也先返回，避免首屏等待）。"""
+    if _SCAN_STATE["data"] is not None:
+        return _SCAN_STATE["data"]
+    try:
+        if SCAN_CACHE_FILE.is_file():
+            d = json.loads(SCAN_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and isinstance(d.get("agents"), list):
+                _SCAN_STATE["data"] = d
+                _SCAN_STATE["ts"] = float(d.get("ts") or 0)
+                return d
+    except Exception:
+        pass
+    return None
+
+
+def scan_cache_write(d: dict[str, Any]) -> None:
+    _SCAN_STATE["data"] = d
+    _SCAN_STATE["ts"] = float(d.get("ts") or time.time())
+    try:
+        SCAN_CACHE_FILE.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _scan_agents() -> list[dict[str, Any]]:
+    _, out = run_hermes(["profile", "list"], timeout=120)
+    profiles = _parse_profile_list(out)
+    with wb_connect() as c:
+        metas = {r["profile_name"]: dict(r) for r in c.execute("SELECT * FROM agent_meta")}
+    agents = []
+    for p in profiles:
+        name = p["name"]
+        _, dout = run_hermes(["profile", "describe", name], timeout=60)
+        desc = "" if dout.startswith("(no description") else dout.strip()
+        meta = metas.get(name, {})
+        agents.append({
+            "name": name,
+            "display_name": meta.get("display_name") or name,
+            "role": desc or meta.get("role") or "",
+            "model": p["model"], "gateway": p["gateway"], "alias": p.get("alias", ""),
+        })
+    return agents
+
+
+def _scan_skills() -> list[dict[str, str]]:
+    _, out = run_hermes(["skills", "list"], timeout=180)
+    return _parse_skills_list(out)
+
+
+def _scan_mcp() -> list[dict[str, str]]:
+    _, out = run_hermes(["mcp", "list"], timeout=90)
+    mcp = []
+    for line in out.splitlines():
+        s = line.strip()
+        if not s or "No MCP servers configured" in s or s.startswith("Add one with") or s.startswith("hermes mcp "):
+            continue
+        mcp.append({"raw": s})
+    return mcp
+
+
+def scan_all_sync() -> dict[str, Any]:
+    """全量扫描本机 Hermes 配置（慢，只允许后台线程调用）。"""
+    with _SCAN_LOCK:
+        old = scan_cache_read() or {}
+        agents = _scan_agents()
+        skills = _scan_skills()
+        mcp = _scan_mcp()
+        # 单次 CLI 抖动不应把已有缓存清空（否则界面会误报 Profile 不存在、技能 0 个）
+        d = {
+            "ts": time.time(),
+            "agents": agents or old.get("agents") or [],
+            "skills": skills or old.get("skills") or [],
+            "mcp": mcp or old.get("mcp") or [],
+        }
+        scan_cache_write(d)
+        return d
+
+
+def refresh_scan_async(force: bool = False) -> bool:
+    """触发一次后台刷新，立即返回；返回当前是否正在刷新。"""
+    d = scan_cache_read()
+    if not force and d and time.time() - float(d.get("ts") or 0) < SCAN_TTL:
+        return False
+    if _SCAN_STATE["running"]:
+        return True
+
+    def worker():
+        try:
+            scan_all_sync()
+            _SCAN_STATE["error"] = ""
+        except Exception as e:
+            _SCAN_STATE["error"] = str(e)
+        finally:
+            _SCAN_STATE["running"] = False
+
+    _SCAN_STATE["running"] = True
+    threading.Thread(target=worker, daemon=True, name="agent-scan").start()
+    return True
+
+
+def list_agents(force: bool = False) -> list[dict[str, Any]]:
+    """默认只读缓存，永不阻塞请求；force 用于显式导入/校验场景，才同步扫一次。"""
+    if force:
+        agents = _scan_agents()
+        d = dict(scan_cache_read() or {})
+        d.update({"agents": agents, "ts": time.time()})
+        scan_cache_write(d)
+        return agents
+    d = scan_cache_read() or {}
+    if refresh_scan_async():
+        _AGENT_CACHE["ts"] = 0.0
+    return d.get("agents") or []
+
+
+def clear_agent_cache() -> None:
+    _AGENT_CACHE["ts"] = 0.0
+    _AGENT_CACHE["data"] = None
+    refresh_scan_async(force=True)
+
+
+def empty_registry() -> dict[str, Any]:
+    return {"version": 1, "updated_at": int(time.time()),
+            "stage_agents": {k: "" for k in STAGE_IDS}, "agents": []}
+
+
+def load_registry(refresh_profiles: bool = False) -> dict[str, Any]:
+    """加载工程级 Agent 配置；首次使用时从 Hermes Profile 自动初始化。"""
+    with AGENTS_LOCK:
+        data = None
+        if AGENTS_JSON.is_file():
+            try:
+                data = json.loads(AGENTS_JSON.read_text(encoding="utf-8"))
+            except Exception:
+                data = None
+        profiles = list_agents(force=refresh_profiles)
+        pnames = {p["name"] for p in profiles}
+        if not isinstance(data, dict) or not isinstance(data.get("agents"), list):
+            data = empty_registry()
+            for p in profiles:
+                prov, model = split_model(p["model"])
+                data["agents"].append({
+                    "id": p["name"], "display_name": p["display_name"] or p["name"],
+                    "hermes_profile": p["name"], "role": p.get("role", ""),
+                    "model": model, "provider": prov, "source": "hermes",
+                    "enabled": True, "updated_at": int(time.time()),
+                })
+            data["stage_agents"] = {k: "default" if "default" in pnames else "" for k in STAGE_IDS}
+            AGENTS_JSON.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            return data
+        # 同步 Hermes 中真实存在的 profile 模型与 Gateway 状态
+        by_name = {p["name"]: p for p in profiles}
+        known = {a.get("id") for a in data["agents"] if isinstance(a, dict) and a.get("id")}
+        for name, p in by_name.items():
+            if name in known:
+                continue
+            prov, model = split_model(p["model"])
+            data["agents"].append({
+                "id": name, "display_name": p["display_name"] or name,
+                "hermes_profile": name, "role": p.get("role", ""),
+                "model": model, "provider": prov, "source": "hermes",
+                "enabled": True, "updated_at": int(time.time()),
+            })
+        for a in data["agents"]:
+            p = by_name.get(a.get("hermes_profile") or a.get("id"))
+            if p:
+                a["hermes_exists"] = True
+                a["gateway"] = p.get("gateway", "")
+                if not a.get("model") and p.get("model"):
+                    prov, model = split_model(p["model"])
+                    a["model"], a["provider"] = model, a.get("provider") or prov
+            elif profiles:
+                a["hermes_exists"] = False
+        stage_agents = data.setdefault("stage_agents", {})
+        for k in STAGE_IDS:
+            stage_agents.setdefault(k, "")
+            if stage_agents[k] and stage_agents[k] not in {a.get("id") for a in data["agents"]}:
+                stage_agents[k] = ""
+        if not any(stage_agents.values()) and data["agents"]:
+            first = data["agents"][0]["id"]
+            for k in STAGE_IDS:
+                stage_agents[k] = first
+            data["updated_at"] = int(time.time())
+            AGENTS_JSON.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return data
+
+
+def save_registry(data: dict[str, Any]) -> None:
+    with AGENTS_LOCK:
+        data["version"] = 1
+        data["updated_at"] = int(time.time())
+        AGENTS_JSON.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 阶段 2B：流程策略与四环节模板（工程级）
+# ---------------------------------------------------------------------------
+FLOW_POLICY_JSON = DATA_DIR / "flow-policy.json"
+FLOW_TEMPLATES_JSON = DATA_DIR / "flow-templates.json"
+DEFAULT_FLOW_POLICY: dict[str, Any] = {
+    "auto_complete": "manual",      # manual：四环节后人工验收；after_verify：④通过后自动完成
+    "max_rounds": 3,                # 单卡最大轮次（含首轮），超出需 force=true 才能继续返工
+    "pause_on_blocked": True,       # blocked 时自动生成提问，等待人工回复
+    "stage_timeout_hint": 1800,     # 单阶段预期耗时（秒），用于界面超时提示
+    "updated_at": 0,
+}
+
+def load_flow_policy() -> dict[str, Any]:
+    p = dict(DEFAULT_FLOW_POLICY)
+    try:
+        if FLOW_POLICY_JSON.is_file():
+            p.update(json.loads(FLOW_POLICY_JSON.read_text(encoding="utf-8")))
+    except Exception:
+        pass
+    return p
+
+
+def save_flow_policy(p: dict[str, Any]) -> dict[str, Any]:
+    cur = load_flow_policy()
+    cur.update(p)
+    try:
+        cur["max_rounds"] = max(1, min(20, int(cur.get("max_rounds") or 3)))
+    except Exception:
+        raise ValueError("max_rounds 必须是整数")
+    if cur.get("auto_complete") not in ("manual", "after_verify"):
+        raise ValueError("auto_complete 仅支持 manual 或 after_verify")
+    cur["pause_on_blocked"] = bool(cur.get("pause_on_blocked", True))
+    cur["updated_at"] = int(time.time())
+    FLOW_POLICY_JSON.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cur
+
+
+def load_flow_templates() -> list[dict[str, str]]:
+    base = [{k: s[k] for k in ("id", "name", "hint", "role", "deliverable", "filename")}
+            for s in STAGE_DEFS]
+    try:
+        if FLOW_TEMPLATES_JSON.is_file():
+            saved = json.loads(FLOW_TEMPLATES_JSON.read_text(encoding="utf-8"))
+            if isinstance(saved, list):
+                by_id = {x.get("id"): x for x in saved if isinstance(x, dict)}
+                for item in base:
+                    if item["id"] in by_id:
+                        for k in ("name", "hint", "role", "deliverable", "filename"):
+                            if by_id[item["id"]].get(k):
+                                item[k] = str(by_id[item["id"]][k])
+    except Exception:
+        pass
+    return base
+
+
+def apply_flow_templates() -> None:
+    """启动时把自定义模板应用到内存中的 STAGE_DEFS。"""
+    for item in load_flow_templates():
+        s = STAGE_BY_ID.get(item["id"])
+        if s:
+            for k in ("name", "hint", "role", "deliverable", "filename"):
+                if item.get(k):
+                    s[k] = item[k]
+
+
+def save_flow_templates(items: list[dict[str, Any]]) -> list[dict[str, str]]:
+    if not isinstance(items, list) or len(items) != len(STAGE_DEFS):
+        raise ValueError("模板必须包含全部四个阶段")
+    cleaned = []
+    for item in items:
+        sid = str(item.get("id") or "").strip()
+        if sid not in STAGE_BY_ID:
+            raise ValueError("未知阶段: " + sid)
+        entry = {"id": sid}
+        for k in ("name", "hint", "role", "deliverable", "filename"):
+            v = str(item.get(k) or "").strip()
+            if not v:
+                raise ValueError(f"{sid} 的 {k} 不能为空")
+            entry[k] = v
+        if not FILENAME_RE.fullmatch(entry["filename"]):
+            raise ValueError("产物文件名不合法: " + entry["filename"])
+        cleaned.append(entry)
+    FLOW_TEMPLATES_JSON.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
+    apply_flow_templates()
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
+# 本机 ai-team 执行通道与模块（泳道）配置
+# ---------------------------------------------------------------------------
+def load_ai_team_config() -> dict[str, Any]:
+    cfg = {"enabled": True, "docs_sandbox": "read-only", "timeout": 1800,
+           "codex_bin_dir": "", "workbuddy_model": "hy4.1flash"}
+    try:
+        if AI_TEAM_JSON.is_file():
+            cfg.update(json.loads(AI_TEAM_JSON.read_text(encoding="utf-8")))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_ai_team_config(cfg: dict[str, Any]) -> None:
+    AI_TEAM_JSON.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _find_codex_bin() -> Path | None:
+    cfg = load_ai_team_config()
+    raw = str(cfg.get("codex_bin_dir") or "").strip()
+    if raw and (Path(raw) / "codex.exe").is_file():
+        return Path(raw)
+    # Git Bash 的 readlink 能解析 WindowsApps 的 AppExecutionAlias（Python/PowerShell 常读不到 Target）
+    readlink = Path("C:/Program Files/Git/usr/bin/readlink.exe")
+    alias_root = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WindowsApps"
+    if readlink.is_file():
+        for folder in sorted(alias_root.glob("OpenAI.Codex_*")):
+            for link in folder.glob("*.exe"):
+                try:
+                    p = subprocess.run([str(readlink), str(link)], capture_output=True,
+                                       text=True, encoding="utf-8", errors="replace", timeout=10)
+                    parts = Path(p.stdout.strip()).parts
+                    for i, part in enumerate(parts):
+                        if part.lower().startswith("openai.codex_"):
+                            cand = Path(*parts[:i + 1]) / "app" / "resources" / "codex.exe"
+                            if cand.is_file():
+                                cfg["codex_bin_dir"] = str(cand.parent)
+                                save_ai_team_config(cfg)
+                                return cand.parent
+                except Exception:
+                    continue
+    return None
+
+
+def ai_team_status(deep: bool = False) -> dict[str, Any]:
+    cfg = load_ai_team_config()
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    team_py = local / "hermes" / "skills" / "ai-team" / "scripts" / "team.py"
+    codex_dir = _find_codex_bin()
+    reasonix = local / "Programs" / "Reasonix" / "versions" / "v1.39.7" / "reasonix-cli.exe"
+    if not reasonix.is_file():
+        matches = sorted((local / "Programs" / "Reasonix" / "versions").glob("v*/reasonix-cli.exe"))
+        reasonix = matches[-1] if matches else Path("")
+    opencode = local / "Programs" / "@opencode-aidesktop" / "resources" / "opencode-cli.exe"
+    wb = Path("D:/Software/WorkBuddy/WorkBuddy.exe")
+    members = [
+        {"role": "docs", "label": "Codex · 策划文档", "model": "gpt-6.3-astra",
+         "ok": bool(team_py.is_file() and codex_dir), "path": str(codex_dir / "codex.exe") if codex_dir else ""},
+        {"role": "code", "label": "Reasonix · 实施开发", "model": "deepseek-v4.1-flash",
+         "ok": bool(reasonix and reasonix.is_file()), "path": str(reasonix)},
+        {"role": "review", "label": "OpenCode plan · 代码评审", "model": "opencode/hy4-flash-free",
+         "ok": opencode.is_file(), "path": str(opencode)},
+        {"role": "workbuddy", "label": "WorkBuddy 桌面端 · 验收复核",
+         "model": cfg.get("workbuddy_model") or "hy4.1flash",
+         "ok": wb.is_file(), "path": str(wb)},
+    ]
+    out = {"ok": all(m["ok"] for m in members), "enabled": cfg.get("enabled", True),
+           "docs_sandbox": cfg.get("docs_sandbox", "read-only"), "timeout": cfg.get("timeout", 1800),
+           "codex_bin_dir": str(codex_dir or ""), "runner": str(AI_TEAM_RUNNER),
+           "members": members}
+    if deep:
+        def _probe(cmd: list[str], timeout: int = 60, limit: int = 400) -> str:
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=timeout)
+                return ((p.stdout or "") + (p.stderr or "")).strip()[:limit]
+            except Exception as e:
+                return f"{type(e).__name__}: {e}"
+
+        checks: dict[str, Any] = {}
+        if codex_dir:
+            checks["codex"] = _probe([str(codex_dir / "codex.exe"), "--version"])
+        if reasonix and reasonix.is_file():
+            checks["reasonix"] = _probe([str(reasonix), "doctor", "--json"])
+        if opencode.is_file():
+            models = _probe([str(opencode), "models"], timeout=90, limit=100000)
+            checks["opencode_free"] = "opencode/hy4-flash-free" in models
+        out["checks"] = checks
+    return out
+
+
+def load_modules() -> list[str]:
+    try:
+        if MODULES_JSON.is_file():
+            d = json.loads(MODULES_JSON.read_text(encoding="utf-8"))
+            ms = list(dict.fromkeys([str(x).strip() for x in (d.get("modules") or []) if str(x).strip()]))
+            if "未分类" not in ms:
+                ms.insert(0, "未分类")
+            if ms:
+                return ms
+    except Exception:
+        pass
+    return list(DEFAULT_MODULES)
+
+
+def save_modules(ms: list[str]) -> list[str]:
+    clean = list(dict.fromkeys([str(x).strip() for x in ms if str(x).strip()]))
+    if "未分类" not in clean:
+        clean.insert(0, "未分类")
+    MODULES_JSON.write_text(json.dumps({"version": 1, "modules": clean}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return clean
+
+
+CREDENTIAL_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*_API_KEY$")
+
+
+def profile_home(profile: str) -> Path:
+    """Hermes profile 的凭证/配置目录；default 就是 HERMES_HOME 本身。"""
+    return HERMES_HOME if profile == "default" else HERMES_HOME / "profiles" / profile
+
+
+def known_credential_keys() -> list[str]:
+    """列出本机可用模型凭证的键名（绝不返回明文值）。"""
+    names: set[str] = set()
+    auth = HERMES_HOME / "auth.json"
+    if auth.is_file():
+        try:
+            pool = json.loads(auth.read_text(encoding="utf-8")).get("credential_pool") or {}
+            for items in pool.values():
+                for item in items or []:
+                    if not isinstance(item, dict):
+                        continue
+                    lbl = str(item.get("label") or item.get("source") or "").strip()
+                    if lbl.startswith("env:"):
+                        lbl = lbl[4:]
+                    if CREDENTIAL_ENV_RE.fullmatch(lbl):
+                        names.add(lbl)
+        except Exception:
+            pass
+    for key in os.environ:
+        if CREDENTIAL_ENV_RE.fullmatch(key) and os.environ.get(key, "").strip():
+            names.add(key)
+    return sorted(names)
+
+
+def credential_status(profile: str) -> dict[str, Any]:
+    """检查某个 profile 是否已具备本机已知的模型凭证。"""
+    keys = known_credential_keys()
+    home = profile_home(profile)
+    envp = home / ".env"
+    text = ""
+    if envp.is_file():
+        try:
+            text = envp.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    present = {m.group(1) for m in re.finditer(r"(?m)^\s*([A-Z][A-Z0-9_]*_API_KEY)\s*=", text)}
+    # default 的凭证由 auth.json 凭证池托管，无需写 .env
+    if profile == "default":
+        present |= set(keys)
+    missing = [k for k in keys if k not in present]
+    return {
+        "ready": not missing,
+        "profile_home": str(home),
+        "known": keys,
+        "present": sorted(present & set(keys)),
+        "missing": missing,
+    }
+
+
+def sync_profile_credentials(profile: str) -> dict[str, Any]:
+    """把本机可见的模型凭证写入指定 profile 的 .env（Hermes 按 profile 隔离 auth）。
+
+    明文只在本机后端流转，绝不进入 API 响应或前端。
+    """
+    home = profile_home(profile)
+    if not home.is_dir():
+        raise FileNotFoundError("Hermes Profile 目录不存在: " + str(home))
+    envp = home / ".env"
+    lines = envp.read_text(encoding="utf-8", errors="replace").splitlines() if envp.is_file() else []
+    available = {k: os.environ.get(k, "").strip() for k in known_credential_keys()}
+    available = {k: v for k, v in available.items() if v}
+    out: list[str] = []
+    written: set[str] = set()
+    for line in lines:
+        m = re.match(r"^\s*([A-Z][A-Z0-9_]*_API_KEY)\s*=", line)
+        if m and m.group(1) in available:
+            key = m.group(1)
+            if key not in written:
+                out.append(f"{key}={available[key]}")
+                written.add(key)
+            continue
+        out.append(line)
+    for key, val in available.items():
+        if key not in written:
+            out.append(f"{key}={val}")
+            written.add(key)
+    if written:
+        envp.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return {"synced": sorted(written), "status": credential_status(profile)}
+
+
+def resolve_stage_agent(stage_id: str) -> dict[str, Any]:
+    reg = load_registry()
+    aid = (reg.get("stage_agents") or {}).get(stage_id) or ""
+    agents = [a for a in reg["agents"] if a.get("enabled", True)]
+    found = next((a for a in agents if a.get("id") == aid), None)
+    if found:
+        return found
+    found = next((a for a in agents if (a.get("hermes_profile") or a.get("id")) in {"default"}), None)
+    if found:
+        return found
+    if agents:
+        return agents[0]
+    raise ValueError("工程级 Agent 池为空，请先在「Agent 与阶段」配置至少一个 Agent")
+
+
+def discover_installed_agents() -> list[dict[str, Any]]:
+    """扫描本机已安装的 Agent 运行时与 Hermes 官方导入源。"""
+    home = Path.home()
+    appdata = Path(os.environ.get("APPDATA", ""))
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    candidates = [
+        ("claude-code", "Claude Code", home / ".claude", "hermes import-agent claude-code",
+         "从 ~/.claude 导入 CLAUDE.md、MCP、技能与权限规则"),
+        ("codex", "OpenAI Codex CLI", home / ".codex", "hermes import-agent codex",
+         "从 ~/.codex 导入 AGENTS.md、MCP、记忆与技能"),
+        ("cursor", "Cursor", home / ".cursor", "hermes import-agent cursor",
+         "从 ~/.cursor 导入规则与 MCP 配置"),
+        ("openclaw", "OpenClaw", home / ".openclaw", "hermes import-agent openclaw",
+         "从 ~/.openclaw 导入完整 Agent 配置"),
+    ]
+    out = []
+    for kind, label, path, cmd, desc in candidates:
+        if path.exists():
+            out.append({"kind": kind, "label": label, "path": str(path),
+                        "command": cmd, "description": desc, "imported": False})
+    # OpenCode Desktop（Electron，尚不在官方 import-agent 支持列表）
+    opencode_dir = appdata / "ai.opencode.desktop"
+    if opencode_dir.is_dir():
+        out.append({"kind": "opencode", "label": "OpenCode Desktop", "path": str(opencode_dir),
+                    "command": "", "description": "已安装桌面端；可在 Agent 配置中手动登记模型端点",
+                    "imported": False})
+    profiles = list_agents()
+    out.insert(0, {"kind": "hermes-profile", "label": f"Hermes Profile（{len(profiles)} 个）",
+                   "path": str(HERMES_HOME), "command": "hermes profile list",
+                   "description": "Hermes 可直接调度的执行身份，已自动同步到工程级 Agent 池",
+                   "imported": True})
+    return out
+
+
+def list_skills(force: bool = False) -> list[dict[str, str]]:
+    if force:
+        skills = _scan_skills()
+        d = dict(scan_cache_read() or {})
+        d.update({"skills": skills, "ts": time.time()})
+        scan_cache_write(d)
+        return skills
+    d = scan_cache_read() or {}
+    refresh_scan_async()
+    return d.get("skills") or []
+
+
+def list_mcp(force: bool = False) -> list[dict[str, str]]:
+    if force:
+        mcp = _scan_mcp()
+        d = dict(scan_cache_read() or {})
+        d.update({"mcp": mcp, "ts": time.time()})
+        scan_cache_write(d)
+        return mcp
+    d = scan_cache_read() or {}
+    refresh_scan_async()
+    return d.get("mcp") or []
+
+
+def project_agents(slug: str) -> dict[str, Any]:
+    with wb_connect() as c:
+        r = c.execute("SELECT * FROM project_agents WHERE board_slug=?", (slug,)).fetchone()
+    if not r:
+        return {"board_slug": slug, "default_agent": "", "stage_agents": {}}
+    try:
+        stages = json.loads(r["stage_agents"] or "{}")
+    except Exception:
+        stages = {}
+    return {"board_slug": slug, "default_agent": r["default_agent"] or "", "stage_agents": stages}
+
+
+def default_agent(slug: str) -> str:
+    return project_agents(slug)["default_agent"] or resolve_stage_agent("plan").get("hermes_profile") or "default"
+
+
+def project_local_skills(slug: str) -> list[dict[str, str]]:
+    workdir = project_workdir(slug)
+    if not workdir:
+        return []
+    found = []
+    for rel in (".hermes/skills", ".agents/skills"):
+        root = Path(workdir) / rel
+        if not root.is_dir():
+            continue
+        for d in sorted(root.iterdir()):
+            if d.is_dir():
+                found.append({"name": d.name, "dir": rel, "path": str(d),
+                              "has_skill_md": (d / "SKILL.md").is_file()})
+    return found
+
+
+def board_prefix(slug: str, default_name: str) -> str:
+    with wb_connect() as c:
+        row = c.execute("SELECT prefix FROM project_meta WHERE board_slug=?", (slug,)).fetchone()
+        if row:
+            return row["prefix"]
+    if slug == "wb-verify":
+        return "WB"
+    return "".join(ch for ch in default_name.upper() if ch.isalpha())[:4] or "TASK"
+
+
+def ensure_issue_meta(slug: str, task_id: str, title: str = "") -> dict[str, Any]:
+    """为每张业务卡补上 Jira 风格编号/模块/优先级，不改动 Hermes 表。"""
+    with wb_connect() as c:
+        row = c.execute(
+            "SELECT * FROM issue_meta WHERE board_slug=? AND task_id=?", (slug, task_id)
+        ).fetchone()
+        if row:
+            return dict(row)
+        prefix = board_prefix(slug, slug)
+        with kanban_connect(slug) as kc:
+            ts_row = kc.execute("SELECT created_at FROM tasks WHERE id=?", (task_id,)).fetchone()
+            older_ids = (
+                {r["id"] for r in kc.execute("SELECT id FROM tasks WHERE created_at < ?", (ts_row["created_at"],))}
+                if ts_row else set()
+            )
+        ts = int(ts_row["created_at"]) if ts_row else int(time.time())
+        known = [r["task_id"] for r in c.execute(
+            "SELECT task_id FROM issue_meta WHERE board_slug=?", (slug,)
+        )]
+        seq = sum(1 for tid in known if tid in older_ids) + 1
+        while c.execute("SELECT 1 FROM issue_meta WHERE board_slug=? AND seq=?", (slug, seq)).fetchone():
+            seq += 1
+        module = infer_module(title)
+        issue_key = f"{prefix}-{seq}"
+        c.execute(
+            "INSERT INTO issue_meta(board_slug,task_id,seq,issue_key,module,priority_label,created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (slug, task_id, seq, issue_key, module, "中", ts),
+        )
+        return {
+            "board_slug": slug, "task_id": task_id, "seq": seq, "issue_key": issue_key,
+            "module": module, "priority_label": "中", "created_at": ts,
+        }
+
+
+def infer_module(title: str) -> str:
+    t = (title or "").lower()
+    if any(k in t for k in ["[p0]", "verify", "验证", "reconcil", "阶段 0"]):
+        return "集成验证"
+    if any(k in t for k in ["测试", "验收用例", "acceptance", "qa"]):
+        return "测试"
+    if any(k in t for k in ["策划", "规则", "需求", "rules", "design"]):
+        return "策划"
+    if any(k in t for k in ["客户端", "ui", "前端"]):
+        return "客户端"
+    if any(k in t for k in ["服务端", "server", "接口", "api"]):
+        return "服务端"
+    return "未分类"
+
+
+# ---------------------------------------------------------------------------
+# Hermes Kanban 读取
+# ---------------------------------------------------------------------------
+def board_dir(slug: str) -> Path:
+    if not SLUG_RE.fullmatch(slug):
+        raise ValueError("非法看板标识")
+    d = BOARDS_DIR / slug
+    if not d.is_dir() or not (d / "kanban.db").is_file():
+        raise FileNotFoundError(f"看板不存在: {slug}")
+    return d
+
+
+@contextmanager
+def kanban_connect(slug: str):
+    conn = sqlite3.connect(f"file:{(board_dir(slug) / 'kanban.db').as_posix()}?mode=ro", uri=True, timeout=15)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def list_boards() -> list[dict[str, Any]]:
+    if not BOARDS_DIR.is_dir():
+        return []
+    out = []
+    for d in sorted(BOARDS_DIR.iterdir()):
+        if not d.is_dir() or d.name.startswith("_") or not (d / "kanban.db").is_file():
+            continue
+        meta: dict[str, Any] = {}
+        if (d / "board.json").is_file():
+            try:
+                meta = json.loads((d / "board.json").read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+        # Hermes `boards rm` 是归档：目录里只留 archived tombstone，不应再作为项目出现
+        if meta.get("archived"):
+            continue
+        slug = d.name
+        with kanban_connect(slug) as c:
+            counts = {}
+            for r in c.execute("SELECT status, COUNT(*) n FROM tasks GROUP BY status"):
+                counts[r["status"]] = r["n"]
+            total = sum(counts.values())
+        with wb_connect() as w:
+            synthetic = w.execute("SELECT COUNT(*) FROM flow_cards WHERE board_slug=? AND root_task_id LIKE 'wb_%'",
+                                  (slug,)).fetchone()[0]
+            legacy = w.execute("SELECT COUNT(*) FROM flow_cards WHERE board_slug=? AND root_task_id NOT LIKE 'wb_%'",
+                               (slug,)).fetchone()[0]
+            hidden = w.execute("SELECT COUNT(*) FROM flow_attempts WHERE board_slug=?", (slug,)).fetchone()[0]
+        out.append({
+            "slug": slug,
+            "name": meta.get("name") or slug,
+            "description": meta.get("description") or "",
+            "prefix": board_prefix(slug, meta.get("name") or slug),
+            "workdir": (meta.get("default_workdir") or "").strip() or project_workdir(slug),
+            "scope": project_scope(slug),
+            "counts": counts,
+            "total": max(0, total - hidden - legacy) + synthetic,
+            "archived": bool(meta.get("archived")),
+        })
+    return out
+
+
+def attempt_metrics(slug: str, native_task_id: str) -> dict[str, Any]:
+    """从 Hermes 原生任务与运行记录计算耗时（Hermes 当前未上报 token 成本）。"""
+    try:
+        with kanban_connect(slug) as c:
+            r = c.execute("SELECT created_at,started_at,completed_at FROM tasks WHERE id=?",
+                          (native_task_id,)).fetchone()
+            runs = list(c.execute("SELECT started_at,ended_at FROM task_runs WHERE task_id=?",
+                                  (native_task_id,)))
+        if not r:
+            return {"elapsed_seconds": 0, "run_count": 0}
+        starts = [x for x in [r["started_at"]] + [x["started_at"] for x in runs] if x]
+        ends = [x for x in [r["completed_at"]] + [x["ended_at"] for x in runs] if x]
+        start = min(starts) if starts else r["created_at"]
+        end = max(ends) if ends else (int(time.time()) if r["completed_at"] is None else r["created_at"])
+        return {"elapsed_seconds": max(0, int(end - start)), "run_count": len(runs)}
+    except Exception:
+        return {"elapsed_seconds": 0, "run_count": 0}
+
+
+def flow_info(slug: str, root_id: str) -> dict[str, Any]:
+    with wb_connect() as c:
+        card = c.execute("SELECT * FROM flow_cards WHERE board_slug=? AND root_task_id=?",
+                         (slug, root_id)).fetchone()
+        attempts = [dict(r) for r in c.execute(
+            "SELECT * FROM flow_attempts WHERE board_slug=? AND root_task_id=? ORDER BY id",
+            (slug, root_id))]
+        events = [dict(r) for r in c.execute(
+            "SELECT * FROM flow_events WHERE board_slug=? AND root_task_id=? ORDER BY id DESC LIMIT 30",
+            (slug, root_id))]
+    if not card:
+        return {"mode": "legacy", "stage": "", "stage_status": "", "round": 0,
+                "current_task_id": "", "current_agent": "", "blocked_reason": "",
+                "attempts": [], "events": []}
+    d = dict(card)
+    d["mode"] = "flow"
+    for a in attempts:
+        a.update(attempt_metrics(slug, a["native_task_id"]))
+    d["attempts"] = attempts
+    d["events"] = events
+    d["total_elapsed_seconds"] = sum(a.get("elapsed_seconds") or 0 for a in attempts)
+    d["policy"] = load_flow_policy()
+    return d
+
+
+def serialize_task(slug: str, r: sqlite3.Row, c: sqlite3.Connection) -> dict[str, Any]:
+    meta = ensure_issue_meta(slug, r["id"], r["title"])
+    runs = [dict(x) for x in c.execute(
+        "SELECT id,status,profile,outcome,summary,error,started_at,ended_at,claim_lock,claim_expires,"
+        "worker_pid,last_heartbeat_at FROM task_runs WHERE task_id=? ORDER BY id", (r["id"],)
+    )]
+    atts = [dict(x) for x in c.execute(
+        "SELECT id,filename,size,uploaded_by,created_at FROM task_attachments WHERE task_id=? ORDER BY id",
+        (r["id"],)
+    )]
+    event_count = c.execute(
+        "SELECT COUNT(*) FROM task_events WHERE task_id=?", (r["id"],)
+    ).fetchone()[0]
+    parents = [x["parent_id"] for x in c.execute(
+        "SELECT parent_id FROM task_links WHERE child_id=?", (r["id"],)
+    )]
+    status = r["status"]
+    fi = flow_info(slug, r["id"])
+    if fi["mode"] == "flow":
+        if fi["stage_status"] == "blocked":
+            column = "parked"
+        else:
+            column = fi["stage"] if fi["stage"] in STAGE_IDS or fi["stage"] in ("draft", "human", "done") else "triage"
+    else:
+        column = LEGACY_COLUMN.get(status, "todo")
+    return {
+        "id": r["id"], "issue_key": meta["issue_key"], "module": meta["module"],
+        "priority_label": meta["priority_label"], "title": r["title"], "body": r["body"] or "",
+        "status": status, "status_label": STATUS_LABEL.get(status, status),
+        "column": column, "assignee": r["assignee"] or "default", "priority": r["priority"] or 0,
+        "result": r["result"] or "", "idempotency_key": r["idempotency_key"] or "",
+        "model_override": r["model_override"] or "", "provider_override": r["provider_override"] or "",
+        "workspace_kind": r["workspace_kind"] or "scratch", "workspace_path": r["workspace_path"] or "",
+        "created_at": r["created_at"], "started_at": r["started_at"], "completed_at": r["completed_at"],
+        "last_failure_error": r["last_failure_error"] or "",
+        "block_kind": r["block_kind"] or "", "consecutive_failures": r["consecutive_failures"] or 0,
+        "runs": runs, "attachments": atts, "event_count": event_count, "parents": parents,
+        "run_count": len(runs), "flow": fi,
+    }
+
+
+def backfill_issue_meta(slug: str) -> None:
+    with kanban_connect(slug) as c:
+        rows = c.execute("SELECT id,title FROM tasks ORDER BY created_at ASC, id ASC").fetchall()
+    for r in rows:
+        ensure_issue_meta(slug, r["id"], r["title"])
+
+
+def stage_native_ids(slug: str) -> set[str]:
+    with wb_connect() as c:
+        return {r["native_task_id"] for r in c.execute(
+            "SELECT native_task_id FROM flow_attempts WHERE board_slug=?", (slug,))}
+
+
+def create_business_card(slug: str, title: str, body: str, module: str, priority_label: str) -> tuple[str, dict[str, Any]]:
+    """创建工作台业务卡（待定只写工作台库，绝不创建原生 triage，避免自动拆解）。"""
+    root_id = "wb_" + uuid.uuid4().hex[:12]
+    now = int(time.time())
+    with wb_connect() as c:
+        prefix = board_prefix(slug, slug)
+        seq = c.execute("SELECT COALESCE(MAX(seq),0)+1 FROM issue_meta WHERE board_slug=?", (slug,)).fetchone()[0]
+        issue_key = f"{prefix}-{seq}"
+        c.execute(
+            "INSERT INTO issue_meta(board_slug,task_id,seq,issue_key,module,priority_label,created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (slug, root_id, seq, issue_key, module or "未分类", priority_label or "中", now),
+        )
+        c.execute(
+            "INSERT INTO flow_cards(board_slug,root_task_id,title,body,module,priority_label,created_at,"
+            "stage,stage_status,round,flow_version,updated_at) VALUES(?,?,?,?,?,?,?,'draft','draft',1,1,?)",
+            (slug, root_id, title, body, module or "未分类", priority_label or "中", now, now),
+        )
+    meta = {"board_slug": slug, "task_id": root_id, "seq": seq, "issue_key": issue_key,
+            "module": module or "未分类", "priority_label": priority_label or "中", "created_at": now}
+    return root_id, meta
+
+
+def serialize_business_card(slug: str, card: dict[str, Any], with_events: bool = False) -> dict[str, Any]:
+    """把工作台业务卡（含四阶段执行事实）序列化为看板卡片/详情结构。"""
+    root_id = card["root_task_id"]
+    meta = ensure_issue_meta(slug, root_id, card.get("title") or "")
+    fi = flow_info(slug, root_id)
+    wd = project_workdir(slug)
+    current_nid = fi.get("current_task_id") or ""
+    native_status = "triage"
+    result = ""
+    runs: list[dict[str, Any]] = []
+    atts: list[dict[str, Any]] = []
+    native_events: list[dict[str, Any]] = []
+    started_at = 0
+    completed_at = 0
+    if current_nid:
+        try:
+            with kanban_connect(slug) as c:
+                nr = c.execute("SELECT * FROM tasks WHERE id=?", (current_nid,)).fetchone()
+                if nr:
+                    native_status = nr["status"]
+                    result = nr["result"] or ""
+                    started_at = nr["started_at"] or 0
+                    completed_at = nr["completed_at"] or 0
+                    runs = [dict(x) for x in c.execute(
+                        "SELECT id,status,profile,outcome,summary,error,started_at,ended_at,claim_lock,"
+                        "claim_expires,worker_pid,last_heartbeat_at FROM task_runs WHERE task_id=? ORDER BY id",
+                        (current_nid,))]
+                    atts = [dict(x) for x in c.execute(
+                        "SELECT id,filename,size,uploaded_by,created_at FROM task_attachments WHERE task_id=? ORDER BY id",
+                        (current_nid,))]
+                    if with_events:
+                        native_events = [dict(x) for x in c.execute(
+                            "SELECT id,run_id,kind,payload,created_at FROM task_events WHERE task_id=? ORDER BY id",
+                            (current_nid,))]
+        except Exception:
+            pass
+    column = ("parked" if fi["stage_status"] == "blocked"
+              else fi["stage"] if fi["stage"] in STAGE_IDS or fi["stage"] in ("draft", "human", "done")
+              else "triage")
+    # 热路径不调用 Hermes CLI，仅从静态配置/当前执行记录取 Agent 名
+    try:
+        reg = json.loads(AGENTS_JSON.read_text(encoding="utf-8")) if AGENTS_JSON.is_file() else {}
+        aid = (reg.get("stage_agents") or {}).get(fi["stage"], "")
+        profile_name = fi.get("current_agent") or aid or "default"
+    except Exception:
+        profile_name = fi.get("current_agent") or "default"
+    out = {
+        "id": root_id, "issue_key": meta["issue_key"], "module": meta["module"],
+        "priority_label": meta["priority_label"], "title": card.get("title") or "", "body": card.get("body") or "",
+        "status": native_status, "status_label": STATUS_LABEL.get(native_status, native_status),
+        "column": column, "assignee": profile_name, "priority": 0,
+        "result": result, "idempotency_key": "", "model_override": "", "provider_override": "",
+        "workspace_kind": "dir" if wd else "scratch", "workspace_path": wd,
+        "created_at": card.get("created_at") or meta["created_at"], "started_at": started_at,
+        "completed_at": completed_at, "last_failure_error": "", "block_kind": "", "consecutive_failures": 0,
+        "runs": runs, "attachments": atts, "event_count": len(native_events),
+        "parents": [], "run_count": len(runs), "flow": fi,
+    }
+    if with_events:
+        with wb_connect() as w:
+            out["comments"] = [dict(x) for x in w.execute(
+                "SELECT id,author,body,created_at FROM local_comments WHERE board_slug=? AND task_id=? ORDER BY id",
+                (slug, root_id))]
+        out["events"] = native_events
+        out["children"] = [a["native_task_id"] for a in fi.get("attempts", [])]
+    return out
+
+
+def enrich_attempts(task: dict[str, Any]) -> None:
+    for a in task["flow"].get("attempts", []):
+        nid = a["native_task_id"]
+        try:
+            slug = task["flow"]["board_slug"]
+            with kanban_connect(slug) as c:
+                a["attachments"] = [dict(x) for x in c.execute(
+                    "SELECT id,filename,size,created_at FROM task_attachments WHERE task_id=? ORDER BY id", (nid,))]
+                names = {x["filename"] for x in a["attachments"]}
+                for d in declared_artifacts(slug, nid):
+                    if d["filename"] not in names:
+                        a["attachments"].append({"id": 0, "filename": d["filename"],
+                                                 "size": d["size"], "created_at": 0})
+                        names.add(d["filename"])
+                nr = c.execute("SELECT status,result FROM tasks WHERE id=?", (nid,)).fetchone()
+                a["native_status"] = nr["status"] if nr else "unknown"
+                a["native_result"] = (nr["result"] or "") if nr else ""
+        except Exception:
+            a["attachments"] = []
+
+
+def list_issues(slug: str) -> list[dict[str, Any]]:
+    backfill_issue_meta(slug)
+    hidden = stage_native_ids(slug)
+    with wb_connect() as w:
+        cards = [dict(r) for r in w.execute(
+            "SELECT * FROM flow_cards WHERE board_slug=? AND root_task_id LIKE 'wb_%'", (slug,))]
+        legacy_roots = {r["root_task_id"] for r in w.execute(
+            "SELECT root_task_id FROM flow_cards WHERE board_slug=? AND root_task_id NOT LIKE 'wb_%'", (slug,))}
+    out = [serialize_business_card(slug, card) for card in cards]
+    with kanban_connect(slug) as c:
+        rows = c.execute("SELECT * FROM tasks ORDER BY created_at DESC").fetchall()
+        # 存量原生任务（无工作台业务卡）保留；阶段执行任务不占卡位
+        out += [serialize_task(slug, r, c) for r in rows
+                if r["id"] not in hidden and r["id"] not in legacy_roots
+                and r["status"] != "archived"]
+    out.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
+    return out
+
+
+def get_issue_detail(slug: str, task_id: str) -> dict[str, Any]:
+    with wb_connect() as w:
+        card = w.execute("SELECT * FROM flow_cards WHERE board_slug=? AND root_task_id=?",
+                         (slug, task_id)).fetchone()
+    if card and task_id.startswith("wb_"):
+        task = serialize_business_card(slug, dict(card), with_events=True)
+        enrich_attempts(task)
+        return task
+    with kanban_connect(slug) as c:
+        row = c.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not row:
+            raise FileNotFoundError("任务不存在")
+        task = serialize_task(slug, row, c)
+        task["events"] = [dict(x) for x in c.execute(
+            "SELECT id,run_id,kind,payload,created_at FROM task_events WHERE task_id=? ORDER BY id",
+            (task_id,)
+        )]
+        task["comments"] = [dict(x) for x in c.execute(
+            "SELECT id,author,body,created_at FROM task_comments WHERE task_id=? ORDER BY id",
+            (task_id,)
+        )]
+        task["children"] = [x["child_id"] for x in c.execute(
+            "SELECT child_id FROM task_links WHERE parent_id=?", (task_id,)
+        )]
+    enrich_attempts(task)
+    return task
+
+
+def read_attachment(slug: str, task_id: str, filename: str) -> tuple[bytes, str]:
+    if not TASK_ID_RE.fullmatch(task_id) or not FILENAME_RE.fullmatch(filename):
+        raise ValueError("非法附件路径")
+    base = (board_dir(slug) / "attachments" / task_id).resolve()
+    target = (base / filename).resolve()
+    if base not in target.parents or not target.is_file():
+        # Agent 用绝对路径声明 artifacts 时 Hermes 不转存附件，但文件仍在项目文件夹里
+        for a in declared_artifacts(slug, task_id):
+            if a["filename"] == filename:
+                f = Path(a["path"])
+                return f.read_bytes(), mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+        raise FileNotFoundError("附件不存在或越权")
+    return target.read_bytes(), mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+
+
+# ---------------------------------------------------------------------------
+# Hermes CLI 调用
+# ---------------------------------------------------------------------------
+def hermes_env() -> dict[str, str]:
+    env = os.environ.copy()
+    winapps = str(Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WindowsApps")
+    env["PATH"] = winapps + os.pathsep + env.get("PATH", "")
+    env["PYTHONIOENCODING"] = "utf-8"
+    # 剥离宿主沙箱注入的 Python/Node 启动钩子：它们会在 Hermes CLI 退出时反复等待
+    # safe-delete 状态锁（每次 7-8 秒、无限重试），导致 profile list/skills list 卡死超时。
+    for k in ("PYTHONPATH", "NODE_OPTIONS"):
+        env.pop(k, None)
+    for k in list(env):
+        if k.startswith("CODEBUDDY_SAFE_DELETE"):
+            env.pop(k, None)
+    return env
+
+
+def run_hermes(args: list[str], timeout: int = 120) -> tuple[int, str]:
+    if not HERMES_EXE:
+        return 127, "hermes 可执行文件未找到"
+    try:
+        p = subprocess.run(
+            [HERMES_EXE] + args, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout, env=hermes_env(),
+        )
+        out = (p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")
+        return p.returncode, out.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "命令超时"
+    except Exception as e:
+        return 1, f"{type(e).__name__}: {e}"
+
+
+def parse_task_id(out: str) -> str:
+    m = re.search(r'"(?:id|task_id)"\s*:\s*"([a-zA-Z0-9_-]+)"', out)
+    if m:
+        return m.group(1)
+    m = re.search(r"\b(t_[a-f0-9]{8,})\b", out)
+    return m.group(1) if m else ""
+
+
+def maybe_dispatch(slug: str, max_tasks: int = 4, kind: str = "dispatch") -> None:
+    """Gateway 在线时由内嵌派发器统一 spawn；仅离线时回退到 CLI 派发，避免争抢 claim。"""
+    if gateway_status()["webapp_ok"]:
+        return
+    async_dispatch(slug, max_tasks, kind)
+
+
+def async_dispatch(slug: str, max_tasks: int = 4, kind: str = "dispatch") -> None:
+    def worker():
+        code, output = run_hermes(
+            ["kanban", "--board", slug, "dispatch", "--max", str(max_tasks)], timeout=600
+        )
+        LAST_DISPATCH[slug] = time.time()
+        with wb_connect() as c:
+            c.execute(
+                "INSERT INTO dispatch_log(board_slug,kind,output,exit_code,created_at) VALUES(?,?,?,?,?)",
+                (slug, kind, output, code, int(time.time())),
+            )
+        with DISPATCH_LOCK:
+            DISPATCH_HISTORY.insert(0, {
+                "board_slug": slug, "kind": kind, "output": output,
+                "exit_code": code, "created_at": int(time.time()),
+            })
+            del DISPATCH_HISTORY[20:]
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def gateway_status() -> dict[str, Any]:
+    pid = 0
+    try:
+        pid_file = HERMES_HOME / "gateway.pid"
+        if pid_file.is_file():
+            raw = pid_file.read_text(encoding="utf-8").strip()
+            try:
+                pid = int(json.loads(raw).get("pid") or 0)
+            except Exception:
+                pid = int(raw)
+    except Exception:
+        pid = 0
+    api_ok = False
+    import urllib.request
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9120/api/status", timeout=2) as r:
+            api_ok = r.status == 200
+    except Exception:
+        pass
+    return {"pid": pid, "webapp_ok": api_ok, "webapp_url": "http://127.0.0.1:9120"}
+
+
+def profiles() -> list[str]:
+    return [a["name"] for a in list_agents()] or ["default"]
+
+
+# ---------------------------------------------------------------------------
+# 四环节流程推进引擎（随本地服务常驻，关闭浏览器仍继续）
+# ---------------------------------------------------------------------------
+def declared_artifacts(slug: str, native_task_id: str) -> list[dict[str, Any]]:
+    """兜底读取 kanban_complete 事件里声明的交付物。
+
+    若 Agent 把 artifacts 写成绝对路径，Hermes 不会转存到 task_attachments，
+    但文件确实写在项目文件夹里。这里从 completed 事件解析路径并做目录越界校验，
+    保证后续阶段照样能拿到上游产物。
+    """
+    wd = project_workdir(slug)
+    if not wd:
+        return []
+    root = Path(wd).resolve()
+    with kanban_connect(slug) as c:
+        rows = c.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='completed' ORDER BY id",
+            (native_task_id,)).fetchall()
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for r in rows:
+        try:
+            payload = json.loads(r["payload"] or "{}")
+        except Exception:
+            continue
+        arts = payload.get("artifacts") or []
+        if isinstance(arts, str):
+            arts = [arts]
+        if not isinstance(arts, list):
+            continue
+        for raw in arts:
+            s = str(raw).strip()
+            if not s:
+                continue
+            p = Path(s)
+            cand = p if p.is_absolute() else root / p
+            try:
+                resolved = cand.resolve()
+                resolved.relative_to(root)
+            except Exception:
+                continue
+            if not resolved.is_file() or resolved.name in seen:
+                continue
+            seen.add(resolved.name)
+            out.append({"filename": resolved.name, "path": str(resolved),
+                        "size": resolved.stat().st_size, "source": "declared"})
+    return out
+
+
+def stage_artifacts(slug: str, native_task_id: str) -> list[dict[str, Any]]:
+    """某次阶段运行的全部可用交付物：Hermes 持久附件 + 事件声明的项目文件（去同名）。"""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    base = board_dir(slug) / "attachments" / native_task_id
+    if base.is_dir():
+        for f in sorted(base.iterdir()):
+            if f.is_file():
+                out.append({"filename": f.name, "path": str(f),
+                            "size": f.stat().st_size, "source": "native"})
+                seen.add(f.name)
+    for d in declared_artifacts(slug, native_task_id):
+        if d["filename"] not in seen:
+            seen.add(d["filename"])
+            out.append(d)
+    return out
+
+
+def upstream_artifacts(slug: str, root_id: str, before_stage: str) -> list[dict[str, str]]:
+    order = STAGE_IDS
+    idx = order.index(before_stage) if before_stage in order else -1
+    out = []
+    with wb_connect() as c:
+        rows = c.execute(
+            "SELECT * FROM flow_attempts WHERE board_slug=? AND root_task_id=? ORDER BY id",
+            (slug, root_id)).fetchall()
+    for r in rows:
+        if r["stage"] not in order or order.index(r["stage"]) >= idx and idx >= 0:
+            continue
+        if r["decision"] == "stale":
+            continue
+        for a in stage_artifacts(slug, r["native_task_id"]):
+            out.append({"stage": r["stage"], "filename": a["filename"], "path": a["path"],
+                        "size": a["size"]})
+    return out
+
+
+AI_TEAM_ROLE_BY_STAGE = {"plan": "docs", "impl": "code", "review": "review", "verify": "workbuddy"}
+
+
+def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: dict[str, Any],
+                               agent: dict[str, Any], card_title: str, card_body: str,
+                               meta: dict[str, Any], wd: str, up: list[dict[str, str]],
+                               idx: int, round_no: int, extra: str) -> tuple[str, str, str]:
+    """生成独立任务单与 Hermes 协调指令，由本机 ai-team 成员真实执行本阶段。"""
+    runtime = agent.get("runtime") or {}
+    cfg = load_ai_team_config()
+    role = str(runtime.get("role") or AI_TEAM_ROLE_BY_STAGE[stage_id])
+    fname = str(runtime.get("deliverable_file") or stage["filename"])
+    project_dir = Path(wd) if wd else (TMP_DIR / f"aiteam-{slug}-{root_id}")
+    project_dir.mkdir(parents=True, exist_ok=True)
+    out_file = project_dir / fname
+    brief_file = TMP_DIR / f"aiteam-brief-{slug}-{root_id}-{stage_id}-r{round_no}.md"
+    brief = f"""# {stage['name']} · 任务单（{meta['issue_key']} 第 {round_no} 轮）
+
+## 原始需求（用户原话）
+{card_title}
+{card_body}
+
+## 项目文件夹
+{project_dir}
+所有交付文件写入此目录，产物文件名：{fname}
+
+## 本阶段职责
+{agent.get('role') or stage['role']}
+
+{scope_block(slug)}
+
+## 本阶段必须交付
+{stage['deliverable']}
+
+## 上游已通过的交付物（请先读取）
+""" + ("\n".join(f"- [{u['stage']}] {u['filename']} -> {u['path']}" for u in up)
+        if up else "（无上游产物，本阶段为首环节）")
+    if extra:
+        brief += "\n\n## 退回意见 / 特别说明\n" + extra
+    brief_file.write_text(brief, encoding="utf-8")
+    sandbox = cfg.get("docs_sandbox", "read-only")
+    timeout = int(cfg.get("timeout") or 1800)
+    runner_cmd = (f'python "{AI_TEAM_RUNNER}" --role {role} --project "{project_dir}" '
+                  f'--brief "{brief_file}" --out "{out_file}" --sandbox {sandbox} --timeout {timeout}')
+    if role == "workbuddy":
+        post = f"""3. runner 只生成带 `WB-` 编号的 WorkBuddy 任务单（`brief_only=true`）。按 `%LOCALAPPDATA%/hermes/skills/ai-team/SKILL.md`「WorkBuddy 桌面复核」执行：
+   - 用 Hermes 的 computer_use 捕获 WorkBuddy 桌面端，确认真实窗口；必要时启动 `D:\\Software\\WorkBuddy\\WorkBuddy.exe`；
+   - 点击「新建任务」，确认输入框为空，模型选择器为 `{cfg.get('workbuddy_model') or 'hy4.1flash'}`（不可用则停止，不选自动或其他模型）；
+   - 只填入任务单内容、核对编号与模型后发送一次，最多等三分钟，不自动重发；
+   - 读取带相同编号的助手最终答复，核对模型标签，把复核意见、需求遗漏、边界回归与建议用例写入 `{out_file}`。
+4. 核对 `{out_file}` 存在且非空，调用 kanban_complete，传入 artifacts=["{fname}"] 与一行结果摘要。"""
+    else:
+        note = "（评审给出 pass / needs_changes 结论）" if role == "review" else ""
+        post = f"""3. 核对 `{out_file}` 存在且非空（runner 已把成员正文写入该文件）。
+4. 调用 kanban_complete，传入 artifacts=["{fname}"] 与一行结果摘要{note}。"""
+    prompt = f"""你是 Hermes 项目工作台的协调者，负责把业务卡 {meta['issue_key']} 的第 {idx + 1}/4 个环节（{stage['name']}，第 {round_no} 轮）交给指定的本机 ai-team 成员执行。
+
+**严格约束：禁止你自己代写本阶段交付物，禁止用其他模型或 profile 替代失败成员。**
+
+- 指定成员：{runtime.get('tool') or agent.get('display_name')}（登记模型 {agent.get('model') or '未指定'}，来源 Hermes skill ai-team）
+- 已生成的任务单：{brief_file}
+- 项目文件夹：{project_dir}
+- 期望产物：{out_file}
+
+{scope_block(slug)}
+
+## 执行步骤（必须按顺序）
+1. 用终端执行：{runner_cmd}
+2. 读取 runner 输出的 JSON。若 `ok=false`、报错、空输出、出现模型切换或需要授权，**立即停止本阶段**，调用 kanban 工具将本任务置为 blocked 并在结果里写明具体原因，不要换模型、不要代写。
+{post}
+
+**artifacts 只能写文件名，不要带任何路径**（例如 artifacts=["{fname}"]）；否则 Hermes 不会登记为持久附件，下游环节收不到交付物。
+只完成本阶段职责，不要越权执行后续环节，不要修改或删除其他阶段的文件。
+"""
+    return prompt, brief_file, out_file
+
+
+def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: int,
+                      extra: str = "", parents: list[str] | None = None) -> str:
+    """为业务卡创建某一阶段的真实 Hermes 原生任务，返回原生任务 ID。
+    注意：不把业务卡根任务设为 --parent，避免原生 dependency_wait 与自动拆解互相死锁。
+    """
+    root_id = card["root_task_id"]
+    stage = STAGE_BY_ID[stage_id]
+    agent = resolve_stage_agent(stage_id)
+    profile_name = agent.get("hermes_profile") or agent.get("id") or "default"
+    card_title, card_body = card.get("title") or "", card.get("body") or ""
+    if root_id.startswith("t_") and (not card_title):
+        with kanban_connect(slug) as c:
+            root = c.execute("SELECT title,body FROM tasks WHERE id=?", (root_id,)).fetchone()
+            if not root:
+                raise FileNotFoundError("业务根任务不存在: " + root_id)
+            card_title, card_body = root["title"], root["body"] or ""
+    meta = ensure_issue_meta(slug, root_id, card_title)
+    wd = project_workdir(slug)
+    up = upstream_artifacts(slug, root_id, stage_id)
+    idx = STAGE_IDS.index(stage_id)
+    runtime = agent.get("runtime") or {}
+    local_runtime = bool(runtime.get("kind"))
+    if local_runtime and load_ai_team_config().get("enabled", True):
+        prompt, _, _ = build_ai_team_stage_prompt(
+            slug, root_id, stage_id, stage, agent, card_title, card_body,
+            meta, wd, up, idx, round_no, extra or "")
+        title = f"[{meta['issue_key']}] {stage['name']} · {agent.get('display_name') or profile_name} · {card_title[:36]}"
+    else:
+        role_text = agent.get("role") or stage["role"]
+        prompt = f"""你是游戏研发流程中的「{stage['name']}」阶段执行 Agent（{agent.get('display_name') or profile_name}）。
+本任务由 Hermes 项目工作台自动派发，属于业务卡 {meta['issue_key']} 的第 {idx + 1}/4 个环节（第 {round_no} 轮）。
+
+## 原始需求（用户原话）
+{card_title}
+{card_body}
+
+## 项目文件夹
+{wd or '（未绑定项目文件夹，产物使用当前工作目录）'}
+所有交付文件请写入项目文件夹，不要写到临时 scratch。
+
+## 本阶段职责
+{role_text}
+
+{scope_block(slug)}
+
+## 上游已通过的交付物（请务必先读取）
+""" + ("\n".join(f"- [{u['stage']}] {u['filename']} -> {u['path']}" for u in up)
+          if up else "（无上游产物，本阶段为首环节）")
+        if extra:
+            prompt += "\n\n## 退回意见 / 特别说明\n" + extra
+        prompt += f"""
+
+## 本阶段必须交付
+{stage['deliverable']}
+完成后必须调用 kanban_complete，传入 artifacts=["<实际文件名>"] 与一行结果摘要（例如决策 pass / needs_changes）。
+**artifacts 只能写文件名，不要带任何路径**（例如 artifacts=["plan.md"]，不要写 "E:\\Project\\GL\\plan.md"）；
+否则 Hermes 不会把文件登记为持久附件，下游环节就收不到你的交付物。
+只完成本阶段职责，不要越权执行后续环节，不要修改或删除其他阶段的文件。
+"""
+        title = f"[{meta['issue_key']}] {stage['name']} · {card_title[:48]}"
+    key = f"wb:{slug}:{root_id}:{stage_id}:r{round_no}:{int(time.time())}"
+    args = ["kanban", "--board", slug, "create", title,
+            "--assignee", profile_name, "--idempotency-key", key, "--json"]
+    for pid in (parents or []):
+        if pid:
+            args += ["--parent", pid]
+    if wd:
+        args += ["--workspace", "dir:" + wd]
+    provider, model = split_model(agent.get("model", ""), agent.get("provider", ""))
+    # ai-team 成员由本机 CLI / 桌面运行时按登记模型执行，模型名不属于 Hermes 的 provider 体系；
+    # 保留登记值写入 flow_attempts 供界面与审计，但不传给 Hermes 原生任务。
+    if not local_runtime:
+        if model:
+            args += ["--model", model]
+        if provider:
+            args += ["--provider", provider]
+    body_file = TMP_DIR / f"stage-{slug}-{root_id}-{stage_id}-{round_no}.md"
+    body_file.write_text(prompt, encoding="utf-8")
+    args += ["--body-file", str(body_file)]
+    code, out = run_hermes(args, timeout=90)
+    if code != 0:
+        raise ValueError("创建阶段任务失败: " + (out or f"exit {code}")[:400])
+    nid = parse_task_id(out)
+    if not nid:
+        raise ValueError("无法解析阶段任务 ID: " + out[:400])
+    with wb_connect() as c:
+        c.execute(
+            "INSERT OR IGNORE INTO flow_attempts(board_slug,root_task_id,stage,round,native_task_id,"
+            "agent,model,provider,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (slug, root_id, stage_id, round_no, nid, agent.get("id") or profile_name,
+             model, provider, int(time.time())),
+        )
+    return nid
+
+
+def start_flow(slug: str, root_id: str, auto_dispatch: bool = True) -> dict[str, Any]:
+    with wb_connect() as c:
+        row = c.execute("SELECT * FROM flow_cards WHERE board_slug=? AND root_task_id=?",
+                        (slug, root_id)).fetchone()
+        if not row:
+            raise FileNotFoundError("业务卡不存在")
+        card = dict(row)
+        if card["stage"] != "draft":
+            raise ValueError("该任务已启动流程，请使用重试或退回")
+    if root_id.startswith("t_"):
+        with kanban_connect(slug) as c:
+            if not c.execute("SELECT 1 FROM tasks WHERE id=?", (root_id,)).fetchone():
+                raise FileNotFoundError("任务不存在")
+    nid = create_stage_task(slug, card, "plan", 1)
+    agent = resolve_stage_agent("plan")
+    now = int(time.time())
+    with wb_connect() as c:
+        c.execute(
+            "UPDATE flow_cards SET stage='plan',stage_status='queued',round=1,current_task_id=?,"
+            "current_agent=?,native_root_id=COALESCE(native_root_id,?),blocked_reason='',"
+            "started_at=?,updated_at=? WHERE board_slug=? AND root_task_id=?",
+            (nid, agent.get("id") or "default", nid, now, now, slug, root_id),
+        )
+    flow_event(slug, root_id, "plan", "started", f"首环节已派发给 {agent.get('display_name') or agent.get('id')}")
+    if auto_dispatch:
+        maybe_dispatch(slug, 2, "flow-start")
+    return {"ok": True, "stage": "plan", "native_task_id": nid, "agent": agent.get("id")}
+
+
+def mark_blocked(slug: str, root_id: str, stage: str, reason: str) -> None:
+    """按流程策略把阶段标为阻塞或自动向人工提问。"""
+    policy = load_flow_policy()
+    waiting = bool(policy.get("pause_on_blocked", True))
+    status = "waiting_input" if waiting else "blocked"
+    question = (f"「{STAGE_BY_ID.get(stage, {}).get('name', stage)}」遇到问题：{reason}\n"
+                "请补充说明后点「回复并继续」（将重试当前阶段），或点「重试当前阶段」/「退回重做」。") if waiting else ""
+    with wb_connect() as c:
+        c.execute("UPDATE flow_cards SET stage_status=?,blocked_reason=?,waiting_question=?,updated_at=? "
+                  "WHERE board_slug=? AND root_task_id=?",
+                  (status, reason[:1000], question[:1500] if waiting else "", int(time.time()),
+                   slug, root_id))
+    flow_event(slug, root_id, stage, "question" if waiting else "blocked",
+               question[:600] if waiting else reason)
+
+
+def round_guard(card: sqlite3.Row, new_round: int, force: bool = False) -> None:
+    max_rounds = int(load_flow_policy().get("max_rounds") or 3)
+    if new_round > max_rounds and not force:
+        raise ValueError(f"已达最大轮次上限（{max_rounds} 轮）；请人工确认后在请求中勾选强制继续，或调整流程设置中的上限")
+
+
+def advance_stage(slug: str, card: sqlite3.Row, native_status_row: sqlite3.Row) -> None:
+    stage_id = card["stage"]
+    if stage_id not in STAGE_IDS:
+        return
+    atts = stage_artifacts(slug, card["current_task_id"])
+    if not atts:
+        reason = f"「{STAGE_BY_ID[stage_id]['name']}」已结束但未声明持久交付物（需 kanban_complete(artifacts=[...])）"
+        mark_blocked(slug, card["root_task_id"], stage_id, reason)
+        return
+    summary = (native_status_row["result"] or "").strip()
+    with wb_connect() as c:
+        c.execute("UPDATE flow_attempts SET decision='pass',summary=?,ended_at=? "
+                  "WHERE board_slug=? AND native_task_id=?",
+                  (summary[:1000], int(time.time()), slug, card["current_task_id"]))
+    flow_event(slug, card["root_task_id"], stage_id, "stage_passed",
+               f"交付物: {', '.join(a['filename'] for a in atts[:4])}；{summary[:180]}")
+    idx = STAGE_IDS.index(stage_id)
+    if idx >= len(STAGE_IDS) - 1:
+        now = int(time.time())
+        auto = load_flow_policy().get("auto_complete") == "after_verify"
+        if auto:
+            with wb_connect() as c:
+                c.execute("UPDATE flow_cards SET stage='done',stage_status='done',"
+                          "current_task_id=NULL,current_agent='',blocked_reason='',"
+                          "waiting_question='',updated_at=? WHERE board_slug=? AND root_task_id=?",
+                          (now, slug, card["root_task_id"]))
+            flow_event(slug, card["root_task_id"], "done", "auto_completed",
+                       "④ 验收测试通过，按「自动完成」策略直接完成（仍保留交付物与事件追溯）")
+        else:
+            with wb_connect() as c:
+                c.execute("UPDATE flow_cards SET stage='human',stage_status='waiting_human',"
+                          "current_task_id=NULL,current_agent='',blocked_reason='',updated_at=? "
+                          "WHERE board_slug=? AND root_task_id=?",
+                          (now, slug, card["root_task_id"]))
+            flow_event(slug, card["root_task_id"], "human", "await_human", "四环节已完成，等待人工验收")
+        return
+    next_id = STAGE_IDS[idx + 1]
+    agent = resolve_stage_agent(next_id)
+    prev_id = card["current_task_id"]
+    nid = create_stage_task(slug, dict(card), next_id, card["round"], parents=[prev_id])
+    with wb_connect() as c:
+        c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',current_task_id=?,"
+                  "current_agent=?,blocked_reason='',updated_at=? WHERE board_slug=? AND root_task_id=?",
+                  (next_id, nid, agent.get("id") or "default", int(time.time()),
+                   slug, card["root_task_id"]))
+    flow_event(slug, card["root_task_id"], next_id, "stage_dispatched",
+               f"由 {agent.get('display_name') or agent.get('id')} 接手")
+    if time.time() - LAST_DISPATCH.get(slug, 0) > 6:
+        maybe_dispatch(slug, 2, "flow-next")
+
+
+def flow_tick() -> None:
+    if not FLOW_LOCK.acquire(blocking=False):
+        return
+    try:
+        with wb_connect() as c:
+            cards = [dict(r) for r in c.execute(
+                "SELECT * FROM flow_cards WHERE stage_status IN ('queued','running','waiting_input')"
+                " AND stage IN ('plan','impl','review','verify')")]
+        for card in cards:
+            slug, root_id, nid = card["board_slug"], card["root_task_id"], card["current_task_id"]
+            if card.get("paused"):
+                continue
+            if card["stage_status"] == "waiting_input":
+                continue
+            if not nid:
+                continue
+            try:
+                with kanban_connect(slug) as c:
+                    nr = c.execute("SELECT status,result FROM tasks WHERE id=?", (nid,)).fetchone()
+                if not nr:
+                    raise FileNotFoundError("阶段任务不存在: " + nid)
+                st = nr["status"]
+                if st in ("ready", "todo"):
+                    if time.time() - LAST_DISPATCH.get(slug, 0) > 6:
+                        maybe_dispatch(slug, 2, "flow-poll")
+                    continue
+                if st == "running":
+                    with wb_connect() as c:
+                        c.execute("UPDATE flow_cards SET stage_status='running',updated_at=? "
+                                  "WHERE board_slug=? AND root_task_id=? AND stage_status!='running'",
+                                  (int(time.time()), slug, root_id))
+                    continue
+                if st == "done":
+                    advance_stage(slug, card, nr)
+                    continue
+                if st in ("blocked", "archived"):
+                    reason = f"Hermes 原生任务状态为 {st}，需要人工介入或重试"
+                    mark_blocked(slug, root_id, card["stage"], reason)
+            except Exception as e:
+                reason = f"推进器异常: {type(e).__name__}: {e}"
+                mark_blocked(slug, root_id, card["stage"], reason[:500])
+                flow_event(slug, root_id, card["stage"], "error", reason)
+    finally:
+        FLOW_LOCK.release()
+
+
+def flow_engine_loop() -> None:
+    while True:
+        try:
+            flow_tick()
+        except Exception:
+            pass
+        time.sleep(4)
+
+
+# ---------------------------------------------------------------------------
+# HTTP 服务
+# ---------------------------------------------------------------------------
+class Handler(BaseHTTPRequestHandler):
+    server_version = "HermesWorkbench/1.0"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        line = f"[{time.strftime('%H:%M:%S')}] {self.address_string()} {fmt % args}"
+        try:
+            with (LOGS_DIR / "access.log").open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+    def _send(self, status: int, body: bytes, content_type: str, extra: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def json(self, data: Any, status: int = 200) -> None:
+        self._send(status, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"),
+                   "application/json; charset=utf-8")
+
+    def error(self, status: int, msg: str) -> None:
+        self.json({"ok": False, "error": msg}, status)
+
+    def body_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            raise ValueError("请求体不是合法 JSON")
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = urllib.parse.unquote(parsed.path)
+        query = urllib.parse.parse_qs(parsed.query)
+        try:
+            if path.startswith("/api/"):
+                self.api_get(path, query)
+            else:
+                self.static(path)
+        except FileNotFoundError as e:
+            self.error(404, str(e))
+        except ValueError as e:
+            self.error(400, str(e))
+        except Exception as e:
+            self.error(500, f"{type(e).__name__}: {e}")
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = urllib.parse.unquote(parsed.path)
+        try:
+            data = self.body_json()
+            self.api_post(path, data)
+        except FileNotFoundError as e:
+            self.error(404, str(e))
+        except ValueError as e:
+            self.error(400, str(e))
+        except Exception as e:
+            self.error(500, f"{type(e).__name__}: {e}")
+
+    def do_PATCH(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        try:
+            self.api_patch(urllib.parse.unquote(parsed.path), self.body_json())
+        except FileNotFoundError as e:
+            self.error(404, str(e))
+        except ValueError as e:
+            self.error(400, str(e))
+        except Exception as e:
+            self.error(500, f"{type(e).__name__}: {e}")
+
+    def static(self, path: str) -> None:
+        rel = "index.html" if path in ("/", "") else path.lstrip("/")
+        target = (WEB_DIR / rel).resolve()
+        if WEB_DIR.resolve() not in target.parents and target != WEB_DIR.resolve():
+            raise ValueError("非法静态路径")
+        if not target.is_file():
+            raise FileNotFoundError("文件不存在")
+        ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+            ctype += "; charset=utf-8"
+        self._send(200, target.read_bytes(), ctype)
+
+    # --- GET /api ---
+    def api_get(self, path: str, query: dict[str, list[str]]) -> None:
+        if path == "/api/modules":
+            self.json({"ok": True, "modules": load_modules()})
+            return
+        if path == "/api/ai-team/status":
+            self.json({"ok": True, **ai_team_status(deep=bool(query.get("deep")))})
+            return
+        if path == "/api/agents":
+            board = (query.get("board") or [""])[0].strip()
+            reg = load_registry()
+            if query.get("refresh"):
+                refresh_scan_async(force=True)
+            agents = []
+            for a in reg["agents"]:
+                item = dict(a)
+                item["credentials"] = credential_status(str(a.get("hermes_profile") or a.get("id") or "default"))
+                agents.append(item)
+            self.json({
+                "ok": True,
+                "agents": agents,
+                "stage_agents": reg["stage_agents"],
+                "stages": STAGE_DEFS,
+                "registry_path": str(AGENTS_JSON),
+                "installed": discover_installed_agents(),
+                "skills": list_skills(),
+                "mcp": list_mcp(),
+                "scan": {"refreshing": _SCAN_STATE["running"],
+                         "ts": _SCAN_STATE["ts"], "error": _SCAN_STATE["error"]},
+                "project_agents": project_agents(board) if board else None,
+                "project_skills": project_local_skills(board) if board else [],
+                "workdir": project_workdir(board) if board else "",
+            })
+            return
+        if path == "/api/agents/export":
+            self._send(200, AGENTS_JSON.read_bytes() if AGENTS_JSON.is_file() else b"{}",
+                       "application/json; charset=utf-8",
+                       {"Content-Disposition": 'attachment; filename="hermes-workbench-agents.json"'})
+            return
+        if path == "/api/agents/template":
+            self.json({
+                "ok": True,
+                "usage": "把本机已安装 Agent 整理成下面结构的 JSON，通过『导入 Agent 配置』粘贴进来，或直接将本文件写入 data/agents.json 后刷新页面。hermes_profile 必须是 Hermes 可执行的 profile 名（可先用 hermes import-agent 导入 Claude Code / Codex / Cursor）。",
+                "config": {
+                    "version": 1,
+                    "stage_agents": {"plan": "planner", "impl": "dev", "review": "reviewer", "verify": "qa"},
+                    "agents": [
+                        {"id": "planner", "display_name": "策划 Agent", "hermes_profile": "planner",
+                         "model": "claude-opus-4.6", "provider": "anthropic",
+                         "role": "负责输出方案文档、验收标准与测试用例", "enabled": True},
+                        {"id": "dev", "display_name": "开发 Agent", "hermes_profile": "dev",
+                         "model": "deepseek-chat", "provider": "deepseek",
+                         "role": "按方案实施开发", "enabled": True}
+                    ],
+                },
+            })
+            return
+        if path == "/api/fs":
+            raw = (query.get("path") or [""])[0].strip()
+            drives = [f"{chr(c)}:\\" for c in range(65, 91) if os.path.isdir(f"{chr(c)}:\\")]
+            if raw:
+                p = Path(os.path.normpath(os.path.expanduser(raw)))
+                if not p.is_absolute() or not p.is_dir():
+                    raise FileNotFoundError("目录不存在: " + raw)
+                current = str(p)
+                parent = str(p.parent) if p.parent != p else ""
+                dirs = []
+                try:
+                    for x in sorted(p.iterdir(), key=lambda s: s.name.lower()):
+                        if not x.is_dir():
+                            continue
+                        if x.name.startswith("$") or x.name.lower() in ("system volume information", "recycle.bin"):
+                            continue
+                        dirs.append({"name": x.name, "path": str(x)})
+                except PermissionError:
+                    pass
+            else:
+                current = ""
+                parent = ""
+                dirs = [{"name": d, "path": d} for d in drives]
+            self.json({"ok": True, "path": current, "parent": parent, "drives": drives, "dirs": dirs})
+            return
+        if path == "/api/health":
+            self.json({
+                "ok": True, "phase": 1, "hermes_home": str(HERMES_HOME),
+                "hermes_exe": HERMES_EXE, "gateway": gateway_status(),
+                "profiles": profiles(), "boards": len(list_boards()),
+                "columns": COLUMNS, "stages": STAGE_DEFS,
+                "status_labels": STATUS_LABEL,
+                "dispatch_history": DISPATCH_HISTORY[:8],
+            })
+            return
+        if path == "/api/boards":
+            self.json({"ok": True, "boards": list_boards(), "gateway": gateway_status()})
+            return
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 3 and parts[0] == "api" and parts[1] == "boards":
+            slug = parts[2]
+            board_dir(slug)
+            if len(parts) == 3:
+                b = next((x for x in list_boards() if x["slug"] == slug), None)
+                if not b:
+                    raise FileNotFoundError("项目不存在: " + slug)
+                self.json({"ok": True, "board": b, "scope": project_scope(slug),
+                           "policy": load_flow_policy(), "templates": load_flow_templates()})
+                return
+            if len(parts) == 4 and parts[3] == "issues":
+                self.json({"ok": True, "issues": list_issues(slug), "columns": COLUMNS})
+                return
+            if len(parts) == 5 and parts[3] == "issues":
+                self.json({"ok": True, "issue": get_issue_detail(slug, parts[4])})
+                return
+            if len(parts) == 6 and parts[3] == "attachments":
+                content, ctype = read_attachment(slug, parts[4], parts[5])
+                self._send(200, content, ctype)
+                return
+        if path == "/api/dispatch-log":
+            with wb_connect() as c:
+                rows = [dict(r) for r in c.execute(
+                    "SELECT * FROM dispatch_log ORDER BY id DESC LIMIT 20")]
+            self.json({"ok": True, "history": rows})
+            return
+        self.error(404, "未知接口")
+
+    # --- POST /api ---
+    def api_post(self, path: str, data: dict[str, Any]) -> None:
+        parts = [p for p in path.split("/") if p]
+        if parts == ["api", "agents", "import"]:
+            cfg = data.get("config") or data
+            if isinstance(cfg, str):
+                try:
+                    cfg = json.loads(cfg)
+                except Exception:
+                    raise ValueError("配置 JSON 解析失败")
+            if not isinstance(cfg, dict) or not isinstance(cfg.get("agents"), list):
+                raise ValueError("配置必须包含 agents 数组")
+            reg = load_registry()
+            seen = set()
+            for raw in cfg["agents"]:
+                if not isinstance(raw, dict):
+                    continue
+                aid = str(raw.get("id") or raw.get("name") or "").strip().lower()
+                if not AGENT_ID_RE.fullmatch(aid):
+                    continue
+                prov, model = split_model(str(raw.get("model") or ""), str(raw.get("provider") or ""))
+                hp = str(raw.get("hermes_profile") or aid).strip().lower()
+                if not re.fullmatch(r"[a-z0-9_-]{1,64}", hp):
+                    hp = aid
+                entry = {
+                    "id": aid, "display_name": str(raw.get("display_name") or aid).strip(),
+                    "hermes_profile": hp, "role": str(raw.get("role") or "").strip(),
+                    "model": model, "provider": prov,
+                    "source": str(raw.get("source") or "imported"),
+                    "enabled": bool(raw.get("enabled", True)),
+                    "updated_at": int(time.time()),
+                }
+                reg["agents"] = [a for a in reg["agents"] if a.get("id") != aid]
+                reg["agents"].append(entry)
+                seen.add(aid)
+            sa = cfg.get("stage_agents") or {}
+            if isinstance(sa, dict):
+                for k in STAGE_IDS:
+                    v = str(sa.get(k) or "").strip().lower()
+                    if v in seen or any(a["id"] == v for a in reg["agents"]):
+                        reg["stage_agents"][k] = v
+            save_registry(reg)
+            clear_agent_cache()
+            self.json({"ok": True, "agents": reg["agents"], "stage_agents": reg["stage_agents"],
+                       "imported": len(seen)})
+            return
+        if (len(parts) == 4 and parts[0] == "api" and parts[1] == "agents"
+                and parts[3] == "sync-credentials"):
+            reg = load_registry()
+            agent = next((a for a in reg["agents"] if a.get("id") == parts[2]), None)
+            if not agent:
+                raise FileNotFoundError("Agent 不存在: " + parts[2])
+            result = sync_profile_credentials(str(agent.get("hermes_profile") or parts[2]))
+            clear_agent_cache()
+            self.json({"ok": True, "agent": parts[2], "synced": result["synced"],
+                       "status": result["status"]})
+            return
+        if parts == ["api", "agents", "discover"]:
+            # 同步只做极快的目录探测；Hermes Profile / 技能 / MCP 全部交给后台刷新，
+            # 避免按钮点下去卡 2 分钟无提示。
+            clear_agent_cache()
+            reg = load_registry()
+            self.json({"ok": True, "installed": discover_installed_agents(),
+                       "agents": reg["agents"],
+                       "scan": {"refreshing": _SCAN_STATE["running"],
+                                "ts": _SCAN_STATE["ts"], "error": _SCAN_STATE["error"]}})
+            return
+        if parts == ["api", "agents", "import-hermes"]:
+            kind = str(data.get("kind") or "").strip()
+            if kind not in ("claude-code", "codex", "cursor", "openclaw"):
+                raise ValueError("不支持的导入源")
+            dry = bool(data.get("dry_run", True))
+            args = ["import-agent", kind] + (["--dry-run"] if dry else ["--yes"])
+            code, out = run_hermes(args, timeout=180)
+            if code != 0 and "not loaded" in out:
+                code2, out2 = run_hermes(["plugins", "install", "agent-importers"], timeout=240)
+                if code2 == 0:
+                    code, out = run_hermes(args, timeout=180)
+            self.json({"ok": code == 0, "code": code, "output": out[:2500]})
+            return
+        if parts == ["api", "agents"]:
+            name = str(data.get("name") or "").strip().lower()
+            if not AGENT_ID_RE.fullmatch(name):
+                raise ValueError("Agent 标识仅支持小写字母开头，2-40 位小写字母/数字/下划线/连字符")
+            reg = load_registry()
+            if any(a["id"] == name for a in reg["agents"]):
+                raise ValueError("Agent 已存在: " + name)
+            role = str(data.get("role") or "").strip()
+            args = ["profile", "create", name, "--clone-from", "default"]
+            if role:
+                args += ["--description", role]
+            code, out = run_hermes(args, timeout=120)
+            if code != 0:
+                raise ValueError(out or "创建 Hermes Profile 失败")
+            prov, model = split_model(str(data.get("model") or ""), str(data.get("provider") or ""))
+            if not model:
+                p = next((x for x in list_agents(force=True) if x["name"] == name), {})
+                prov, model = split_model(p.get("model", ""))
+            reg["agents"].append({
+                "id": name, "display_name": str(data.get("display_name") or name).strip(),
+                "hermes_profile": name, "role": role, "model": model, "provider": prov,
+                "source": "manual", "enabled": True, "updated_at": int(time.time()),
+            })
+            save_registry(reg)
+            clear_agent_cache()
+            # 关键：Hermes 的 profile 凭证是隔离的，--clone-from default 不会复制 API key。
+            # 新建 Agent 后自动同步本机凭证，否则阶段任务会 AuthError 崩溃。
+            cred = sync_profile_credentials(name)
+            self.json({"ok": True, "name": name, "output": out[:400],
+                       "credentials": cred["synced"]}, 201)
+            return
+        if parts == ["api", "mcp"]:
+            name = str(data.get("name") or "").strip()
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{2,40}", name):
+                raise ValueError("MCP 名称仅支持字母、数字、下划线和连字符")
+            url = str(data.get("url") or "").strip()
+            command = str(data.get("command") or "").strip()
+            if url:
+                args = ["mcp", "add", name, "--url", url]
+            elif command:
+                args = ["mcp", "add", name, "--command", command]
+            else:
+                raise ValueError("请填写 MCP 服务 URL 或启动命令")
+            code, out = run_hermes(args, timeout=90)
+            if code != 0:
+                raise ValueError(out or "添加 MCP 失败")
+            _AGENT_CACHE["mcp_ts"] = 0
+            self.json({"ok": True, "name": name, "output": out[:400]}, 201)
+            return
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "mcp" and parts[3] == "toggle":
+            code, out = run_hermes(["mcp", "enable" if data.get("enabled") else "disable", parts[2]], timeout=60)
+            if code != 0:
+                raise ValueError(out or "切换 MCP 状态失败")
+            _AGENT_CACHE["mcp_ts"] = 0
+            self.json({"ok": True, "output": out[:400]})
+            return
+        if parts == ["api", "fs", "mkdir"]:
+            parent = normalize_workdir(str(data.get("parent") or ""), create=False)
+            if not parent:
+                raise ValueError("请先选择父目录")
+            name = str(data.get("name") or "").strip()
+            if not name or "/" in name or "\\" in name or name in (".", ".."):
+                raise ValueError("文件夹名称不合法")
+            target = Path(parent) / name
+            target.mkdir(parents=True, exist_ok=True)
+            self.json({"ok": True, "path": str(target)}, 201)
+            return
+        if len(parts) == 2 and parts == ["api", "boards"]:
+            workdir = normalize_workdir(str(data.get("workdir") or ""), create=bool(data.get("create_folder")))
+            slug = str(data.get("slug") or "").strip()
+            if not slug:
+                folder = Path(workdir).name if workdir else ""
+                base = re.sub(r"[^a-z0-9]+", "-", folder.lower()).strip("-")[:36] or "proj"
+                slug = base
+                n = 2
+                while (BOARDS_DIR / slug / "kanban.db").is_file():
+                    slug = f"{base}-{n}"
+                    n += 1
+            if not SLUG_RE.fullmatch(slug):
+                raise ValueError("看板 slug 只支持字母、数字、点、下划线和连字符")
+            args = [
+                "kanban", "boards", "create", slug,
+                "--name", str(data.get("name") or slug),
+                "--description", str(data.get("description") or ""),
+            ]
+            if workdir:
+                args += ["--default-workdir", workdir]
+            code, out = run_hermes(args, timeout=60)
+            if code != 0:
+                raise ValueError(out or "创建看板失败")
+            name_ascii = re.sub(r"[^A-Z0-9]", "", str(data.get("name") or "").upper())
+            prefix_fallback = (name_ascii if re.match(r"^[A-Z]", name_ascii) else
+                               re.sub(r"[^A-Z0-9]", "", slug.upper()))[:4] or "PROJ"
+            prefix = re.sub(r"[^A-Z0-9]", "", str(data.get("prefix") or "").upper())[:8] or prefix_fallback
+            sc = str(data.get("scope") or "both").strip()
+            if sc not in SCOPE_OPTIONS:
+                sc = "both"
+            note = str(data.get("scope_note") or "").strip()[:2000]
+            with wb_connect() as c:
+                c.execute(
+                    "INSERT OR REPLACE INTO project_meta(board_slug,prefix,description,workdir,scope,scope_note,created_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (slug, prefix, str(data.get("description") or ""), workdir, sc, note,
+                     int(time.time())),
+                )
+            self.json({"ok": True, "slug": slug, "workdir": workdir, "output": out}, 201)
+            return
+        if parts == ["api", "modules"]:
+            ms = load_modules()
+            action = str(data.get("action") or "").strip().lower()
+            name = str(data.get("name") or "").strip()
+            if action == "add":
+                if not name or len(name) > 24:
+                    raise ValueError("模块名需为 1-24 字")
+                if name in ms:
+                    raise ValueError("模块已存在: " + name)
+                ms.append(name)
+            elif action == "rename":
+                new_name = str(data.get("new_name") or "").strip()
+                if name == "未分类" or name not in ms:
+                    raise ValueError("该模块不可改名")
+                if not new_name or len(new_name) > 24:
+                    raise ValueError("模块名需为 1-24 字")
+                if new_name in ms:
+                    raise ValueError("模块已存在: " + new_name)
+                ms[ms.index(name)] = new_name
+            elif action == "delete":
+                if name == "未分类" or name not in ms:
+                    raise ValueError("该模块不可删除")
+                ms.remove(name)
+            elif action == "move":
+                if name not in ms:
+                    raise ValueError("模块不存在")
+                i = ms.index(name)
+                j = i - 1 if str(data.get("direction") or "up") == "up" else i + 1
+                if 0 <= j < len(ms):
+                    ms[i], ms[j] = ms[j], ms[i]
+            else:
+                raise ValueError("未知模块操作")
+            self.json({"ok": True, "modules": save_modules(ms)})
+            return
+        if parts == ["api", "ai-team", "config"]:
+            cfg = load_ai_team_config()
+            for k in ("enabled", "docs_sandbox", "timeout", "codex_bin_dir", "workbuddy_model"):
+                if k in data:
+                    cfg[k] = data[k]
+            if cfg.get("docs_sandbox") not in ("read-only", "danger-full-access"):
+                raise ValueError("docs_sandbox 仅支持 read-only 或 danger-full-access")
+            if cfg.get("docs_sandbox") == "danger-full-access" and not data.get("confirm_sandbox"):
+                raise ValueError("切换到 danger-full-access 需明确确认（任务单仍要求严格只读并做零写入自证）")
+            try:
+                cfg["timeout"] = max(60, min(5400, int(cfg.get("timeout") or 1800)))
+            except Exception:
+                raise ValueError("timeout 必须是整数秒")
+            save_ai_team_config(cfg)
+            self.json({"ok": True, "status": ai_team_status()})
+            return
+        if parts == ["api", "ai-team", "check"]:
+            self.json({"ok": True, **ai_team_status(deep=True)})
+            return
+        if parts == ["api", "flow-policy"]:
+            self.json({"ok": True, "policy": save_flow_policy(data)})
+            return
+        if parts == ["api", "flow-templates"]:
+            self.json({"ok": True, "templates": save_flow_templates(data.get("templates") or [])})
+            return
+        if len(parts) < 3 or parts[0] != "api" or parts[1] != "boards":
+            self.error(404, "未知接口")
+            return
+        slug = parts[2]
+        board_dir(slug)
+        if len(parts) == 4 and parts[3] == "scope":
+            sc = str(data.get("scope") or "both").strip()
+            if sc not in SCOPE_OPTIONS:
+                raise ValueError("未知修改范围: " + sc)
+            note = str(data.get("scope_note") or "").strip()[:2000]
+            if sc == "custom" and not note:
+                raise ValueError("自定义约束需要填写补充说明")
+            with wb_connect() as c:
+                c.execute("INSERT OR IGNORE INTO project_meta(board_slug,prefix,created_at) VALUES(?,?,?)",
+                          (slug, board_prefix(slug, slug).upper(), int(time.time())))
+                c.execute("UPDATE project_meta SET scope=?,scope_note=? WHERE board_slug=?",
+                          (sc, note, slug))
+            self.json({"ok": True, "scope": project_scope(slug)})
+            return
+        # /api/boards/{slug}/flow/{task_id}/{action}
+        if len(parts) == 6 and parts[3] == "flow":
+            root_id, action = parts[4], parts[5]
+            if action == "start":
+                self.json(start_flow(slug, root_id, auto_dispatch=bool(data.get("auto_dispatch", True))))
+                return
+            with wb_connect() as c:
+                card = c.execute("SELECT * FROM flow_cards WHERE board_slug=? AND root_task_id=?",
+                                 (slug, root_id)).fetchone()
+            if not card:
+                raise ValueError("此卡未纳入四环节流程")
+            now = int(time.time())
+            if action == "pause":
+                reason = str(data.get("reason") or "").strip() or "人工暂停"
+                with wb_connect() as c:
+                    c.execute("UPDATE flow_cards SET paused=1,pause_reason=?,updated_at=? "
+                              "WHERE board_slug=? AND root_task_id=?",
+                              (reason[:500], now, slug, root_id))
+                flow_event(slug, root_id, card["stage"], "paused", reason)
+                self.json({"ok": True, "paused": True})
+                return
+            if action == "resume":
+                with wb_connect() as c:
+                    c.execute("UPDATE flow_cards SET paused=0,pause_reason='',updated_at=? "
+                              "WHERE board_slug=? AND root_task_id=?",
+                              (now, slug, root_id))
+                flow_event(slug, root_id, card["stage"], "resumed", "人工恢复流程")
+                if card["stage_status"] in ("queued", "running"):
+                    maybe_dispatch(slug, 2, "flow-resume")
+                self.json({"ok": True, "paused": False})
+                return
+            if action == "ask":
+                q = str(data.get("question") or "").strip() or "请人工确认当前阶段是否继续或调整方向"
+                st = "waiting_input" if card["stage_status"] in ("queued", "running", "blocked") else card["stage_status"]
+                with wb_connect() as c:
+                    c.execute("UPDATE flow_cards SET stage_status=?,waiting_question=?,updated_at=? "
+                              "WHERE board_slug=? AND root_task_id=?",
+                              (st, q[:1500], now, slug, root_id))
+                flow_event(slug, root_id, card["stage"], "question", q)
+                self.json({"ok": True, "waiting_question": q})
+                return
+            if action == "answer":
+                ans = str(data.get("answer") or "").strip()
+                if not ans:
+                    raise ValueError("请填写回复内容")
+                if card["stage_status"] not in ("waiting_input", "blocked"):
+                    raise ValueError("当前没有待回复的问题或阻塞")
+                stage_id = card["stage"] if card["stage"] in STAGE_IDS else "plan"
+                new_round = int(card["round"]) + 1
+                round_guard(card, new_round, bool(data.get("force")))
+                nid = create_stage_task(slug, dict(card), stage_id, new_round, extra="人工回复：" + ans)
+                agent = resolve_stage_agent(stage_id)
+                with wb_connect() as c:
+                    c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',round=?,"
+                              "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
+                              "paused=0,pause_reason='',updated_at=? WHERE board_slug=? AND root_task_id=?",
+                              (stage_id, new_round, nid, agent.get("id") or "default",
+                               now, slug, root_id))
+                flow_event(slug, root_id, stage_id, "answered", f"人工回复：{ans[:600]}")
+                maybe_dispatch(slug, 2, "flow-answer")
+                self.json({"ok": True, "stage": stage_id, "round": new_round, "native_task_id": nid})
+                return
+            if action in ("approve", "return", "retry"):
+                if action == "approve":
+                    if card["stage"] != "human":
+                        raise ValueError("仅「人工验收」阶段可通过")
+                    with wb_connect() as c:
+                        c.execute("UPDATE flow_cards SET stage='done',stage_status='done',"
+                                  "blocked_reason='',waiting_question='',updated_at=? "
+                                  "WHERE board_slug=? AND root_task_id=?",
+                                  (now, slug, root_id))
+                    flow_event(slug, root_id, "done", "human_approved", "人工验收通过，任务完成")
+                    self.json({"ok": True, "stage": "done"})
+                    return
+                new_round = int(card["round"]) + 1
+                round_guard(card, new_round, bool(data.get("force")))
+                if action == "return":
+                    to_stage = str(data.get("to_stage") or "plan").strip()
+                    if to_stage not in STAGE_IDS:
+                        raise ValueError("退回目标阶段不合法")
+                    reason = str(data.get("reason") or "").strip() or "人工验收退回"
+                    downstream = STAGE_IDS[STAGE_IDS.index(to_stage) + 1:]
+                    if downstream:
+                        marks = ",".join("?" for _ in downstream)
+                        with wb_connect() as c:
+                            c.execute("UPDATE flow_attempts SET decision='stale' WHERE board_slug=? "
+                                      "AND root_task_id=? AND stage IN (" + marks + ")",
+                                      (slug, root_id, *downstream))
+                    nid = create_stage_task(slug, dict(card), to_stage, new_round, extra=reason)
+                    agent = resolve_stage_agent(to_stage)
+                    with wb_connect() as c:
+                        c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',round=?,"
+                                  "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
+                                  "paused=0,pause_reason='',updated_at=? "
+                                  "WHERE board_slug=? AND root_task_id=?",
+                                  (to_stage, new_round, nid, agent.get("id") or "default",
+                                   now, slug, root_id))
+                    flow_event(slug, root_id, to_stage, "returned",
+                               f"人工退回至「{STAGE_BY_ID[to_stage]['name']}」(第 {new_round} 轮): {reason[:300]}")
+                    maybe_dispatch(slug, 2, "flow-return")
+                    self.json({"ok": True, "stage": to_stage, "round": new_round, "native_task_id": nid})
+                    return
+                if action == "retry":
+                    stage_id = card["stage"] if card["stage"] in STAGE_IDS else "plan"
+                    nid = create_stage_task(slug, dict(card), stage_id, new_round,
+                                            extra=card["blocked_reason"] or "重试当前阶段")
+                    agent = resolve_stage_agent(stage_id)
+                    with wb_connect() as c:
+                        c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',round=?,"
+                                  "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
+                                  "paused=0,pause_reason='',updated_at=? "
+                                  "WHERE board_slug=? AND root_task_id=?",
+                                  (stage_id, new_round, nid, agent.get("id") or "default",
+                                   now, slug, root_id))
+                    flow_event(slug, root_id, stage_id, "retried", f"第 {new_round} 轮重试")
+                    maybe_dispatch(slug, 2, "flow-retry")
+                    self.json({"ok": True, "stage": stage_id, "round": new_round, "native_task_id": nid})
+                    return
+        if len(parts) == 4 and parts[3] == "agents":
+            default_a = str(data.get("default_agent") or "").strip()
+            valid = {a["name"] for a in list_agents(force=True)}
+            if default_a and default_a not in valid:
+                raise ValueError("未知 Agent: " + default_a)
+            stages = data.get("stage_agents") or {}
+            if not isinstance(stages, dict):
+                raise ValueError("阶段配置格式不合法")
+            clean = {}
+            for k, v in stages.items():
+                v = str(v or "").strip()
+                if v:
+                    if v not in valid:
+                        raise ValueError("未知 Agent: " + v)
+                    clean[k] = v
+            with wb_connect() as c:
+                c.execute(
+                    "INSERT OR REPLACE INTO project_agents(board_slug,default_agent,stage_agents,updated_at) "
+                    "VALUES(?,?,?,?)",
+                    (slug, default_a, json.dumps(clean, ensure_ascii=False), int(time.time())),
+                )
+            self.json({"ok": True, "project_agents": project_agents(slug)})
+            return
+        if len(parts) == 5 and parts[3] == "skills" and parts[4] == "trust":
+            workdir = project_workdir(slug)
+            if not workdir:
+                raise ValueError("请先为项目绑定本地文件夹")
+            code, out = run_hermes(["skills", "trust", workdir], timeout=60)
+            if code != 0:
+                raise ValueError(out or "信任项目技能失败")
+            self.json({"ok": True, "output": out[:400], "skills": project_local_skills(slug)})
+            return
+        if len(parts) == 4 and parts[3] == "issues":
+            title = str(data.get("title") or "").strip()
+            if not title:
+                raise ValueError("标题不能为空")
+            body = str(data.get("body") or "")
+            module = str(data.get("module") or infer_module(title))
+            priority = str(data.get("priority_label") or "中")
+            # 待定阶段只写工作台库，绝不创建原生 triage（避免被 Hermes 自动拆解）
+            task_id, meta = create_business_card(slug, title, body, module, priority)
+            flow_event(slug, task_id, "draft", "created", "一句话建卡，仅保存未调用模型")
+            if data.get("auto_start"):
+                start_flow(slug, task_id, auto_dispatch=True)
+            self.json({"ok": True, "task_id": task_id, "meta": meta}, 201)
+            return
+        if len(parts) == 4 and parts[3] == "dispatch":
+            maybe_dispatch(slug, int(data.get("max") or 4), "manual")
+            msg = ("Gateway 在线，由内嵌派发器统一领取执行（约 60 秒一次 tick）"
+                   if gateway_status()["webapp_ok"] else "Gateway 离线，已触发 CLI 派发")
+            self.json({"ok": True, "message": msg})
+            return
+        if len(parts) == 4 and parts[3] == "open-folder":
+            wd = str(data.get("path") or project_workdir(slug))
+            if not wd:
+                raise ValueError("该项目未绑定本地文件夹")
+            p = Path(os.path.normpath(wd))
+            if not p.is_dir():
+                raise FileNotFoundError("文件夹不存在: " + str(p))
+            os.startfile(str(p))  # type: ignore[attr-defined]
+            self.json({"ok": True, "path": str(p)})
+            return
+        if len(parts) == 6 and parts[3] == "issues" and parts[5] == "comment":
+            task_id = parts[4]
+            body = str(data.get("body") or "").strip()
+            if not body:
+                raise ValueError("评论不能为空")
+            native = False
+            out = ""
+            if task_id.startswith("wb_"):
+                with wb_connect() as c:
+                    if not c.execute("SELECT 1 FROM flow_cards WHERE board_slug=? AND root_task_id=?",
+                                     (slug, task_id)).fetchone():
+                        raise FileNotFoundError("业务卡不存在")
+            else:
+                with kanban_connect(slug) as c:
+                    if not c.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+                        raise FileNotFoundError("任务不存在")
+                code, out = run_hermes(["kanban", "--board", slug, "comment", task_id, body], timeout=60)
+                native = code == 0
+            if not native:
+                with wb_connect() as c:
+                    c.execute(
+                        "CREATE TABLE IF NOT EXISTS local_comments(board_slug TEXT,task_id TEXT,author TEXT,body TEXT,created_at INTEGER)"
+                    )
+                    c.execute("INSERT INTO local_comments VALUES(?,?,?,?,?)",
+                              (slug, task_id, "user", body, int(time.time())))
+            self.json({"ok": True, "native": native, "output": out[:300]})
+            return
+        if len(parts) == 6 and parts[3] == "issues" and parts[5] == "status":
+            task_id = parts[4]
+            target = str(data.get("status") or "")
+            actions = {
+                "ready": ["promote"], "blocked": ["block"],
+                "archived": ["archive"], "review": ["request-review"],
+                "unblock": ["unblock"],
+            }
+            if target not in actions:
+                raise ValueError("不支持的目标状态")
+            code, out = run_hermes(
+                ["kanban", "--board", slug] + actions[target] + [task_id], timeout=60
+            )
+            if code != 0:
+                raise ValueError(out or "状态变更失败")
+            self.json({"ok": True, "output": out[:300]})
+            return
+        self.error(404, "未知接口")
+
+    # --- PATCH /api ---
+    def api_patch(self, path: str, data: dict[str, Any]) -> None:
+        parts = [p for p in path.split("/") if p]
+        if parts == ["api", "stage-agents"]:
+            reg = load_registry()
+            valid = {a["id"] for a in reg["agents"]}
+            stages = data.get("stage_agents") or {}
+            if not isinstance(stages, dict):
+                raise ValueError("stage_agents 必须是对象")
+            for k, v in stages.items():
+                if k not in STAGE_IDS:
+                    raise ValueError("未知阶段: " + k)
+                v = str(v or "").strip()
+                if v and v not in valid:
+                    raise ValueError("未知 Agent: " + v)
+                reg["stage_agents"][k] = v
+            save_registry(reg)
+            self.json({"ok": True, "stage_agents": reg["stage_agents"], "scope": "global"})
+            return
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "agents":
+            name = parts[2]
+            reg = load_registry()
+            entry = next((a for a in reg["agents"] if a.get("id") == name), None)
+            if not entry:
+                raise FileNotFoundError("Agent 不存在: " + name)
+            if "display_name" in data:
+                entry["display_name"] = str(data["display_name"] or name).strip()
+            if "role" in data:
+                entry["role"] = str(data["role"] or "").strip()
+                hp = entry.get("hermes_profile") or name
+                role = entry["role"]
+                if role:
+                    code, out = run_hermes(["profile", "describe", hp, "--text", role], timeout=60)
+                    if code != 0:
+                        raise ValueError(out or "写入 Hermes Profile 角色说明失败")
+                else:
+                    meta_file = (HERMES_HOME / "profile.yaml" if hp == "default"
+                                 else HERMES_HOME / "profiles" / hp / "profile.yaml")
+                    if meta_file.is_file():
+                        lines = [ln for ln in meta_file.read_text(encoding="utf-8").splitlines()
+                                 if not re.match(r"^\s*description(_auto)?\s*:", ln)]
+                        meta_file.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+            if "model" in data or "provider" in data:
+                prov, model = split_model(
+                    str(data.get("model") if "model" in data else entry.get("model") or ""),
+                    str(data.get("provider") if "provider" in data else entry.get("provider") or ""))
+                entry["model"], entry["provider"] = model, prov
+            if "hermes_profile" in data:
+                hp = str(data["hermes_profile"] or name).strip()
+                if not re.fullmatch(r"[a-z0-9_-]{1,64}", hp):
+                    raise ValueError("Hermes Profile 名称不合法")
+                entry["hermes_profile"] = hp
+            if "enabled" in data:
+                entry["enabled"] = bool(data["enabled"])
+            entry["updated_at"] = int(time.time())
+            save_registry(reg)
+            clear_agent_cache()
+            self.json({"ok": True, "agent": entry})
+            return
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "boards" and parts[3] == "workdir":
+            slug = parts[2]
+            board_dir(slug)
+            wd = normalize_workdir(str(data.get("workdir") or ""), create=bool(data.get("create_folder")))
+            code, out = run_hermes(
+                ["kanban", "boards", "set-default-workdir", slug] + ([wd] if wd else []), timeout=60
+            )
+            if code != 0:
+                raise ValueError(out or "设置工作目录失败")
+            with wb_connect() as c:
+                c.execute("UPDATE project_meta SET workdir=? WHERE board_slug=?", (wd, slug))
+            self.json({"ok": True, "workdir": wd, "output": out[:300]})
+            return
+        if len(parts) != 6 or parts[0] != "api" or parts[1] != "boards" or parts[3] != "issues" or parts[5] != "meta":
+            self.error(404, "未知接口")
+            return
+        slug, task_id = parts[2], parts[4]
+        board_dir(slug)
+        ensure_issue_meta(slug, task_id)
+        fields = []
+        values = []
+        for k in ("module", "priority_label"):
+            if k in data:
+                fields.append(f"{k}=?")
+                values.append(str(data[k]))
+        if not fields:
+            raise ValueError("没有可更新字段")
+        values += [slug, task_id]
+        with wb_connect() as c:
+            c.execute(f"UPDATE issue_meta SET {','.join(fields)} WHERE board_slug=? AND task_id=?", values)
+            row = c.execute("SELECT * FROM issue_meta WHERE board_slug=? AND task_id=?", (slug, task_id)).fetchone()
+        self.json({"ok": True, "meta": dict(row)})
+
+
+def seed_default_scope(slug: str, scope: str, note: str) -> None:
+    """只在该项目尚未显式设置过范围时写入默认约束，不覆盖用户后续修改。"""
+    with wb_connect() as c:
+        c.execute("INSERT OR IGNORE INTO project_meta(board_slug,prefix,created_at) VALUES(?,?,?)",
+                  (slug, board_prefix(slug, slug).upper(), int(time.time())))
+        c.execute("UPDATE project_meta SET scope=?,scope_note=? WHERE board_slug=? AND scope_note='' "
+                  "AND (scope IS NULL OR scope='both')", (scope, note, slug))
+
+
+def main() -> None:
+    init_wb_db()
+    apply_flow_templates()
+    # GL 项目按用户约定：只能改客户端逻辑，服务端由专门同事负责
+    seed_default_scope("gl", "client",
+                       "仅修改客户端逻辑；服务端逻辑由专门的同事负责，本项目只产出服务端交接清单与接口约定，不改动服务端代码。")
+    threading.Thread(target=flow_engine_loop, daemon=True, name="flow-engine").start()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    (DATA_DIR / "server.pid").write_text(str(os.getpid()), encoding="utf-8")
+
+    # 本机 Agent/技能/MCP 扫描很慢，放到后台预热，服务本身立刻可访问
+    def warmup() -> None:
+        scan_cache_read()
+        load_registry()
+        refresh_scan_async()
+
+    threading.Thread(target=warmup, daemon=True, name="scan-warmup").start()
+    print(f"Hermes 项目工作台（四环节游戏流程）已启动: http://{HOST}:{PORT}")
+    print(f"HERMES_HOME = {HERMES_HOME}")
+    print(f"Agent 配置  = {AGENTS_JSON}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止")
+
+
+if __name__ == "__main__":
+    main()

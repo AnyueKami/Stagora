@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "updated_at": 0,
+  "stage_agents": {
+    "plan": "default",
+    "impl": "default",
+    "review": "default",
+    "verify": "default"
+  },
+  "agents": [
+    {
+      "id": "default",
+      "display_name": "default",
+      "hermes_profile": "default",
+      "role": "",
+      "model": "",
+      "provider": "",
+      "source": "hermes",
+      "enabled": true,
+      "updated_at": 0
+    }
+  ]
+}

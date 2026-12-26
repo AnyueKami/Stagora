@@ -1,0 +1,33 @@
+# ---- 运行时数据：每台机器独立，禁止入库 ----
+data/workbench.db
+data/workbench.db-*
+data/server.pid
+data/tmp/
+data/agent-scan.json
+data/agents.json
+data/ai-team.json
+data/modules.json
+data/flow-policy.json
+# 上面几项的可入库示例（由仓库提供，首次启动时按需复制）
+!data/*.example.json
+
+# ---- 日志、截图、备份 ----
+logs/
+backups/
+
+# ---- Python 缓存 ----
+__pycache__/
+*.py[cod]
+
+# ---- 本地验证 / 演示产物（非工程源码）----
+phase0-verify/
+tmp-flow-final/
+tmp-flow-*/
+tmp*/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

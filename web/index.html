@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hermes 项目工作台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- 全局左侧导航（Jira 风格） -->
+    <aside class="global-nav">
+      <div class="brand" title="Hermes 项目工作台">
+        <div class="brand-mark">H</div>
+        <div class="brand-text">Hermes<br/><span>项目工作台</span></div>
+      </div>
+
+      <div class="nav-section-label">项目</div>
+      <div id="project-list" class="project-list"></div>
+      <button id="btn-new-project" class="nav-add" type="button">＋ 新建项目</button>
+
+      <div class="nav-spacer"></div>
+      <div class="nav-section-label">管理</div>
+      <button id="btn-agents" class="nav-add" type="button">🤖 Agent 与阶段配置</button>
+      <div id="gateway-badge" class="gateway-badge">
+        <span class="dot"></span><span>Gateway 检测中</span>
+      </div>
+      <div class="nav-phase">阶段 1 · 游戏研发四环节</div>
+    </aside>
+
+    <!-- 主区域 -->
+    <main class="main">
+      <header class="project-header">
+        <div class="project-title-row">
+          <div class="project-avatar" id="project-avatar">WB</div>
+          <div>
+            <h1 id="project-name">加载中…</h1>
+            <p id="project-desc" class="project-desc"></p>
+          </div>
+        </div>
+        <div class="header-actions">
+          <input id="search-input" class="search" type="search" placeholder="搜索编号、标题、执行者…" />
+          <button id="btn-refresh" class="btn btn-subtle" type="button" title="刷新数据">↻ 刷新</button>
+          <button id="btn-dispatch" class="btn btn-subtle" type="button" title="立即触发 Hermes 派发">▶ 派发一次</button>
+          <button id="btn-create" class="btn btn-primary" type="button">＋ 一句话建卡</button>
+        </div>
+      </header>
+
+      <nav class="tabs">
+        <button class="tab active" data-tab="board" type="button">看板</button>
+        <button class="tab" data-tab="overview" type="button">项目概览</button>
+        <button class="tab" data-tab="agents" type="button">Agent 与阶段</button>
+        <button class="tab" data-tab="flow" type="button">流程设置</button>
+        <button class="tab" data-tab="verify" type="button">集成验证</button>
+        <div class="tabs-right">
+          <span id="last-updated" class="muted"></span>
+          <span id="issue-count" class="pill-count"></span>
+        </div>
+      </nav>
+
+      <section id="tab-board" class="tab-panel active">
+        <div class="board-toolbar">
+          <div class="toolbar-left">
+            <span class="toolbar-label">泳道</span>
+            <select id="lane-select" class="select">
+              <option value="module">模块</option>
+              <option value="none">不分组</option>
+            </select>
+            <button id="btn-toggle-lanes" class="btn btn-mini" type="button">全部折叠</button>
+          </div>
+          <div class="toolbar-right">
+            <span class="legend"><i class="leg leg-triage"></i>待定仅保存</span>
+            <span class="legend"><i class="leg leg-running"></i>四环节自动交接</span>
+            <span class="legend"><i class="leg leg-done"></i>人工通过后完成</span>
+          </div>
+        </div>
+        <div id="board-scroller" class="board-scroller">
+          <div id="board" class="board"></div>
+        </div>
+      </section>
+
+      <section id="tab-overview" class="tab-panel">
+        <div id="overview" class="overview"></div>
+      </section>
+
+      <section id="tab-agents" class="tab-panel">
+        <div id="agent-page" class="agent-page"></div>
+      </section>
+
+      <section id="tab-flow" class="tab-panel">
+        <div id="flow-page" class="agent-page"></div>
+      </section>
+
+      <section id="tab-verify" class="tab-panel">
+        <div id="verify" class="verify"></div>
+      </section>
+    </main>
+
+    <!-- 右侧任务详情抽屉 -->
+    <div id="drawer-backdrop" class="drawer-backdrop"></div>
+    <aside id="drawer" class="drawer">
+      <div id="drawer-content"></div>
+    </aside>
+
+    <!-- 弹窗 -->
+    <div id="modal-backdrop" class="modal-backdrop">
+      <div id="modal" class="modal"></div>
+    </div>
+
+    <div id="toast" class="toast"></div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

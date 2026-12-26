@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "docs_sandbox": "read-only",
+  "timeout": 1800,
+  "codex_bin_dir": "",
+  "workbuddy_model": ""
+}

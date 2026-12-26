@@ -1,0 +1,7 @@
+{
+  "auto_complete": "manual",
+  "max_rounds": 3,
+  "pause_on_blocked": true,
+  "stage_timeout_hint": 1800,
+  "updated_at": 0
+}
