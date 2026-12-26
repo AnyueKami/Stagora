@@ -530,6 +530,12 @@
 
   // ---------- 渲染：集成验证面板 ----------
   function renderVerify() {
+    // 该页展示阶段 0 的本机实测记录；他人本机没有这个演示看板时给出说明，不做无效跳转
+    if (!state.boards.some((b) => b.slug === "wb-verify")) {
+      $("#verify").innerHTML = `<div class="panel"><h3>集成验证看板</h3>
+        <p class="muted">此页展示阶段 0 在本机的三项实测记录（记录于 <code>wb-verify</code> 看板）。当前本机没有该演示看板，属正常情况；实测结论见 <code>docs/阶段0-集成验证报告.md</code>。</p></div>`;
+      return;
+    }
     if (state.slug !== "wb-verify") {
       $("#verify").innerHTML = `<div class="panel"><h3>集成验证看板</h3>
         <p class="muted">阶段 0 的三项真实实测记录在 <span class="link" id="jump-verify">wb-verify</span> 看板中。点击切换到该看板查看。</p></div>`;
