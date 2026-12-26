@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hermes 项目工作台 · 本地 Web 服务（游戏研发四环节流程版）
+"""Stagora（序场）· Hermes 之上的本地 Web 服务（游戏研发四环节流程版）
 
 零外部依赖，仅使用 Python 标准库。
 数据源：Hermes 原生 Kanban（HERMES_HOME/kanban/boards/<slug>/kanban.db、board.json、attachments）。
@@ -56,6 +56,7 @@ if not HERMES_EXE:
 
 PORT = int(os.environ.get("WB_PORT", "8765"))
 HOST = "127.0.0.1"
+APP_NAME = "Stagora"
 
 SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 TASK_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
@@ -1626,7 +1627,7 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
         note = "（评审给出 pass / needs_changes 结论）" if role == "review" else ""
         post = f"""3. 核对 `{out_file}` 存在且非空（runner 已把成员正文写入该文件）。
 4. 调用 kanban_complete，传入 artifacts=["{fname}"] 与一行结果摘要{note}。"""
-    prompt = f"""你是 Hermes 项目工作台的协调者，负责把业务卡 {meta['issue_key']} 的第 {idx + 1}/4 个环节（{stage['name']}，第 {round_no} 轮）交给指定的本机 ai-team 成员执行。
+    prompt = f"""你是 {APP_NAME} 的协调者，负责把业务卡 {meta['issue_key']} 的第 {idx + 1}/4 个环节（{stage['name']}，第 {round_no} 轮）交给指定的本机 ai-team 成员执行。
 
 **严格约束：禁止你自己代写本阶段交付物，禁止用其他模型或 profile 替代失败成员。**
 
@@ -1678,7 +1679,7 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
     else:
         role_text = agent.get("role") or stage["role"]
         prompt = f"""你是游戏研发流程中的「{stage['name']}」阶段执行 Agent（{agent.get('display_name') or profile_name}）。
-本任务由 Hermes 项目工作台自动派发，属于业务卡 {meta['issue_key']} 的第 {idx + 1}/4 个环节（第 {round_no} 轮）。
+本任务由 {APP_NAME} 自动派发，属于业务卡 {meta['issue_key']} 的第 {idx + 1}/4 个环节（第 {round_no} 轮）。
 
 ## 原始需求（用户原话）
 {card_title}
@@ -2035,7 +2036,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/agents/export":
             self._send(200, AGENTS_JSON.read_bytes() if AGENTS_JSON.is_file() else b"{}",
                        "application/json; charset=utf-8",
-                       {"Content-Disposition": 'attachment; filename="hermes-workbench-agents.json"'})
+                       {"Content-Disposition": f'attachment; filename="{APP_NAME.lower()}-agents.json"'})
             return
         if path == "/api/agents/template":
             self.json({
@@ -2720,7 +2721,7 @@ def main() -> None:
         refresh_scan_async()
 
     threading.Thread(target=warmup, daemon=True, name="scan-warmup").start()
-    print(f"Hermes 项目工作台（四环节游戏流程）已启动: http://{HOST}:{PORT}")
+    print(f"{APP_NAME}（四环节游戏流程）已启动: http://{HOST}:{PORT}")
     print(f"HERMES_HOME = {HERMES_HOME}")
     print(f"Agent 配置  = {AGENTS_JSON}")
     try:

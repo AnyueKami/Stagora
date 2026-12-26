@@ -1,4 +1,6 @@
-# Hermes 项目工作台
+# Stagora · 序场
+
+> 造词：**stage**（环节）+ **agora**（古希腊交接货物与消息的广场）。中文别称「序场」，Git 仓库名 `stagora`。
 
 在本机 Hermes 之上做的一层「项目 / 看板 / 四环节流程」工作台：一句话建卡 → 四个环节由各自固定的本机 Agent 真实执行 → 交付物落到项目文件夹 → 人工验收通过或退回。
 
@@ -39,7 +41,7 @@ Linux / macOS 目前不支持：`.bat` 脚本、`taskkill`、`%LOCALAPPDATA%`、
 
 ```bat
 git clone <仓库地址>
-cd hermes-workbench
+cd stagora
 setup.bat          :: 把 data/*.example.json 复制成本机配置（已存在的不覆盖）
 start.bat           :: 启动并自动打开浏览器
 ```

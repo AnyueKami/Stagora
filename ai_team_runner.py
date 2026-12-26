@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hermes 项目工作台 · 本机 ai-team 执行通道
+"""Stagora（序场）· 本机 ai-team 执行通道
 
 由 Hermes 在阶段任务中调用，负责把 ai-team skill 的四个成员接成可审计的执行单元：
   - docs   -> Codex CLI (gpt-6.3-astra)

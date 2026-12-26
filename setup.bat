@@ -2,7 +2,7 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 echo ============================================
-echo   Hermes 项目工作台 - 首次安装（本机配置初始化）
+echo   Stagora - 首次安装（本机配置初始化）
 echo ============================================
 if not exist "data" mkdir "data"
 for %%F in (agents ai-team flow-policy modules) do (

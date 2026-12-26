@@ -6,7 +6,7 @@ set "STAMP=%STAMP: =0%"
 set "DEST=%~dp0backups\%STAMP%"
 if not exist "%~dp0backups" mkdir "%~dp0backups"
 if not exist "%DEST%" mkdir "%DEST%"
-echo 正在备份工作台数据到 %DEST% ...
+echo 正在备份 Stagora 工作台数据到 %DEST% ...
 xcopy /E /I /H /Y "%~dp0data\*" "%DEST%\data\" >nul
 if exist "%LOCALAPPDATA%\hermes\kanban\boards" (
   xcopy /E /I /H /Y "%LOCALAPPDATA%\hermes\kanban\boards\*" "%DEST%\hermes-boards\" >nul
