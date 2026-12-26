@@ -33,4 +33,4 @@ GitHub 上选 **「工具问题反馈」** 模板（`.github/ISSUE_TEMPLATE/bug_
 - Python 只用标准库，前端为原生 HTML/CSS/JS，无构建步骤、无新增依赖。
 - 源码 UTF-8，注释与界面文案中文；`.bat` 保持 CRLF。
 - 默认值写在 `server.py` 的常量里（如 `STAGE_DEFS`、`DEFAULT_FLOW_POLICY`），**不要把任何具体项目名、个人目录、个人 Agent 名硬编码进源码**——那是使用者的本机数据。
-- `docs/阶段*-验收*` 是本机验证记录，仅作参考；工具行为以源码和 `README.md` 为准。
+- `docs/阶段*-验收*` 是本机验证记录，仅作参考；其中的本机绝对路径、用户名与带版本号的 WindowsApps 包名已做脱敏占位，工具行为以源码和 `README.md` 为准。
