@@ -13,7 +13,7 @@
 
 | 数据 | 位置 |
 |---|---|
-| 工作台库（`workbench.db`）、本机配置 `data/*.json` | 本仓库 `data/`，已全部被 `.gitignore` 忽略 |
+| 工作台库（`workbench.db`）、本机配置 `data/*.json`（含 `flow-templates.json`） | 本仓库 `data/`，已全部被 `.gitignore` 忽略 |
 | Hermes 原生看板 / 附件 / 任务运行记录 | `%LOCALAPPDATA%\hermes\kanban\boards\` |
 
 服务固定监听 `127.0.0.1`（`HOST` 常量），且**没有任何鉴权**。所以：
@@ -53,7 +53,7 @@ python server.py
 
 停止用 `stop.bat`，备份用 `backup.bat`（同时打包 `data/` 与 Hermes 看板/附件）。
 
-上线前自检（需服务在线）：`python tests/phase2b_smoke.py`，共 20 项。
+自检（需服务在线、且本机至少建了一个项目）：`python tests/phase2b_smoke.py`，共 21 项，不绑定任何具体项目或具体配置。
 
 ## 目录说明
 
@@ -69,9 +69,11 @@ docs/                  设计方案 + 阶段 0/1/2A 验收指南 + 阶段 2B 落
 
 ## 参与修改
 
-- 改代码：优先改 `server.py`、`ai_team_runner.py`、`web/*`、`tests/*`；提交前跑一次 `python tests/phase2b_smoke.py`。
-- 改本机行为（流程策略、模块、范围约束、Agent 绑定）：直接在网站的「流程设置 / 项目概览 / Agent 与阶段」里改，**不要提交** `data/*.json`。
-- 提交信息建议写清「改了哪个环节 + 怎么验证」，便于别人对照 `docs/` 的阶段报告。
+**仓库 = 纯工具代码；配置和数据 = 各自本机。** 详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+- 改代码（工具本身的问题）：改 `server.py`、`ai_team_runner.py`、`web/*`、`tests/*`，跑 `python tests/phase2b_smoke.py` 后提 PR。
+- 改本机行为（流程策略、四环节模板、模块、项目修改范围、Agent 绑定与模型）：直接在网站的「流程设置 / 项目概览 / Agent 与阶段」里改，写入 `data/*.json`，**不提交**。
+- 源码里不允许硬编码任何具体项目名、个人目录、个人 Agent 名。
 - 已知限制见 `docs/阶段2B-上线前必测与落档报告.md`：修改范围约束是提示词 + 审计级而非文件系统沙箱；Hermes 未上报 token 用量，界面不估算成本。
 
 ## 许可证

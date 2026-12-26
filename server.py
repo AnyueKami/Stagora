@@ -1703,7 +1703,7 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
 ## 本阶段必须交付
 {stage['deliverable']}
 完成后必须调用 kanban_complete，传入 artifacts=["<实际文件名>"] 与一行结果摘要（例如决策 pass / needs_changes）。
-**artifacts 只能写文件名，不要带任何路径**（例如 artifacts=["plan.md"]，不要写 "E:\\Project\\GL\\plan.md"）；
+**artifacts 只能写文件名，不要带任何路径**（例如 artifacts=["plan.md"]，不要写 "D:\\MyProject\\plan.md"）；
 否则 Hermes 不会把文件登记为持久附件，下游环节就收不到你的交付物。
 只完成本阶段职责，不要越权执行后续环节，不要修改或删除其他阶段的文件。
 """
@@ -2706,21 +2706,9 @@ class Handler(BaseHTTPRequestHandler):
         self.json({"ok": True, "meta": dict(row)})
 
 
-def seed_default_scope(slug: str, scope: str, note: str) -> None:
-    """只在该项目尚未显式设置过范围时写入默认约束，不覆盖用户后续修改。"""
-    with wb_connect() as c:
-        c.execute("INSERT OR IGNORE INTO project_meta(board_slug,prefix,created_at) VALUES(?,?,?)",
-                  (slug, board_prefix(slug, slug).upper(), int(time.time())))
-        c.execute("UPDATE project_meta SET scope=?,scope_note=? WHERE board_slug=? AND scope_note='' "
-                  "AND (scope IS NULL OR scope='both')", (scope, note, slug))
-
-
 def main() -> None:
     init_wb_db()
     apply_flow_templates()
-    # GL 项目按用户约定：只能改客户端逻辑，服务端由专门同事负责
-    seed_default_scope("gl", "client",
-                       "仅修改客户端逻辑；服务端逻辑由专门的同事负责，本项目只产出服务端交接清单与接口约定，不改动服务端代码。")
     threading.Thread(target=flow_engine_loop, daemon=True, name="flow-engine").start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     (DATA_DIR / "server.pid").write_text(str(os.getpid()), encoding="utf-8")

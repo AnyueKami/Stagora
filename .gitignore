@@ -8,6 +8,7 @@ data/agents.json
 data/ai-team.json
 data/modules.json
 data/flow-policy.json
+data/flow-templates.json
 # 上面几项的可入库示例（由仓库提供，首次启动时按需复制）
 !data/*.example.json
 

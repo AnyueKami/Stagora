@@ -8,6 +8,7 @@ Gateway 离线回退逻辑、重启对账不重复执行。
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import server  # noqa: E402
 
-BASE = "http://127.0.0.1:8765"
+BASE = f"http://127.0.0.1:{os.environ.get('WB_PORT', '8765')}"
 RESULTS: list[tuple[str, bool, str]] = []
 
 
@@ -46,6 +47,17 @@ def req(path: str, data=None, method: str | None = None):
 
 
 def main() -> int:
+    # 0. 自检不绑定任何具体项目：取本机第一个可用项目，没有则提示先建项目
+    _, bd = req("/api/boards")
+    boards = [b["slug"] for b in (bd.get("boards") or [])]
+    board = boards[0] if boards else ""
+    check("存在可用项目（本机数据）", bool(board), board or "请先在网站新建一个项目")
+    if not board:
+        print("\n自检需要至少一个本机项目；建好项目后重跑：python tests/phase2b_smoke.py")
+        return 1
+    _, md = req("/api/modules")
+    module = ((md.get("modules") or ["未分类"])[0] if isinstance(md.get("modules"), list) else "未分类")
+
     # 1. 服务与首屏时延
     for path in ("/", "/api/health", "/api/boards", "/api/agents", "/api/modules", "/api/ai-team/status"):
         t = time.time()
@@ -80,44 +92,45 @@ def main() -> int:
     code, d = req("/api/boards/no-such-board-xyz/issues", {"title": "不应成功"})
     check("无项目无法建卡", code == 404, f"{code}")
 
-    # 4. 项目范围约束注入到任务单与协调提示词
-    sc = server.project_scope("gl")
+    # 4. 项目范围约束注入到任务单与协调提示词（与具体项目、具体范围无关）
+    sc = server.project_scope(board)
     agent = server.resolve_stage_agent("plan")
+    workdir = server.project_workdir(board) or str(server.TMP_DIR)
     _, brief_file, _ = server.build_ai_team_stage_prompt(
-        "gl", "wb_smoke", "plan", server.STAGE_BY_ID["plan"], agent,
-        "客户端按钮优化", "", {"issue_key": "GL-9"}, "E:/Project/GL", [], 0, 1, "")
+        board, "wb_smoke", "plan", server.STAGE_BY_ID["plan"], agent,
+        "范围约束自检", "", {"issue_key": "SMOKE-9"}, workdir, [], 0, 1, "")
     brief = brief_file.read_text(encoding="utf-8")
-    check("GL 仅客户端范围", sc["scope"] == "client" and "禁止修改" in sc["rule"])
-    check("范围注入阶段任务单", "项目修改范围约束" in brief and "仅客户端" in brief and "服务端同事" in brief)
+    check("项目范围规则可用", bool(sc.get("scope")) and bool(sc.get("rule")), sc["label"])
+    check("范围注入阶段任务单", "项目修改范围约束" in brief
+          and f"**{sc['label']}**" in brief and "是否越界" in brief)
     brief_file.unlink(missing_ok=True)
 
     # 5. 项目隔离：不同看板同名附件不可互读，路径越界拒绝
-    boards = [b["slug"] for b in req("/api/boards")[1]["boards"]]
     check("项目列表无归档残影", "wb-2b-smoke" not in boards and "wb-flow-smoke" not in boards, ",".join(boards))
     try:
-        server.read_attachment("gl", "t_00000000", "../secret.txt")
+        server.read_attachment(board, "t_00000000", "../secret.txt")
         check("附件越界拒绝", False, "未抛错")
     except ValueError:
         check("附件越界拒绝", True)
 
     # 6. 待定卡零原生任务、重复启动幂等、暂停/提问/轮次上限
-    code, d = req("/api/boards/gl/issues", {"title": "SMOKE-2B 仅在待定验证", "module": "客户端", "auto_start": False})
+    code, d = req(f"/api/boards/{board}/issues", {"title": "SMOKE-2B 仅在待定验证", "module": module, "auto_start": False})
     tid = d.get("task_id") if code == 201 else ""
     check("待定建卡成功", code == 201 and bool(tid), str(tid))
     if tid:
-        with server.kanban_connect("gl") as c:
+        with server.kanban_connect(board) as c:
             n = c.execute("SELECT COUNT(*) FROM tasks WHERE id=?", (tid,)).fetchone()[0]
         check("待定卡不创建原生任务（零模型调用）", n == 0)
-        c1, _ = req(f"/api/boards/gl/flow/{tid}/pause", {"reason": "smoke"})
-        c2, _ = req(f"/api/boards/gl/flow/{tid}/resume", {})
-        c3, _ = req(f"/api/boards/gl/flow/{tid}/ask", {"question": "smoke question"})
+        c1, _ = req(f"/api/boards/{board}/flow/{tid}/pause", {"reason": "smoke"})
+        c2, _ = req(f"/api/boards/{board}/flow/{tid}/resume", {})
+        c3, _ = req(f"/api/boards/{board}/flow/{tid}/ask", {"question": "smoke question"})
         check("暂停/恢复/提问接口", c1 == 200 and c2 == 200 and c3 == 200)
         # 清理该待定卡的元数据
         with server.wb_connect() as c:
             for t in ("issue_meta", "local_comments"):
-                c.execute(f"DELETE FROM {t} WHERE board_slug='gl' AND task_id=?", (tid,))
+                c.execute(f"DELETE FROM {t} WHERE board_slug=? AND task_id=?", (board, tid))
             for t in ("flow_events", "flow_cards"):
-                c.execute(f"DELETE FROM {t} WHERE board_slug='gl' AND root_task_id=?", (tid,))
+                c.execute(f"DELETE FROM {t} WHERE board_slug=? AND root_task_id=?", (board, tid))
         # 用伪造 row 验证轮次上限
         class Fake:
             round = 3
