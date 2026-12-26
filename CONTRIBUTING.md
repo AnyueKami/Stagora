@@ -6,7 +6,7 @@
 
 | 层 | 内容 | 在哪里 | 是否入 Git |
 |---|---|---|---|
-| **工具代码**（可优化、可回馈） | `server.py`、`ai_team_runner.py`、`web/*`、`tests/*`、`*.bat`、`README.md`、`CONTRIBUTING.md`、本目录文档 | 仓库 | ✅ 提 PR |
+| **工具代码**（可优化、可回馈） | `server.py`、`ai_team_runner.py`、`web/*`、`tests/*`、`*.bat`、`README.md`、`CONTRIBUTING.md`、`docs/使用指南.md`、`.github/` | 仓库 | ✅ 提 PR |
 | **本机配置**（每人一份） | `data/agents.json`、`data/ai-team.json`、`data/modules.json`、`data/flow-policy.json`、`data/flow-templates.json` | 仓库 `data/`，已被 `.gitignore` 全部忽略 | ❌ 不提交 |
 | **本机数据**（每人一份） | `data/workbench.db`（项目/范围/卡片/事件）、`%LOCALAPPDATA%\hermes\kanban\boards`（Hermes 原生看板、附件、运行记录） | 本机 | ❌ 不提交 |
 
@@ -26,7 +26,7 @@
 
 **② 提 issue**（暂时没空改代码）
 
-请带上：界面位置（哪个页/哪个按钮）、复现步骤、期望与实际行为、Python 与 Hermes 版本、Windows 版本、相关截图（截图放附件，别提交进仓库）。
+GitHub 上选 **「工具问题反馈」** 模板（`.github/ISSUE_TEMPLATE/bug_report.md`），按栏目带上：界面位置（哪个页/哪个按钮）、复现步骤、期望与实际行为、Python 与 Hermes 版本、Windows 版本、相关截图（截图放附件，别提交进仓库）。纯本机配置 / CLI 没装好的问题，先对照 `docs/使用指南.md` §2 与 §7，不必提 issue。
 
 ## 约定
 
