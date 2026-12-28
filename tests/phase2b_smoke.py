@@ -231,6 +231,44 @@ def main() -> int:
           and "btn-archived" in (ROOT / "web/index.html").read_text(encoding="utf-8")
           and "showRemoveProject" in (ROOT / "web/app.js").read_text(encoding="utf-8"))
 
+    # 9b. 统一项目/分组归档：所有 Agent 共用身份块与归档目录
+    name = server.board_display_name(board)
+    ctx = server.project_context_block(board, "客户端", "wb_ctx_smoke", "SMOKE-3")
+    out_dir = server.stage_project_dir(board, "客户端", "SMOKE-3")
+    check("统一项目/分组身份块",
+          name in ctx and "客户端" in ctx and "SMOKE-3" in ctx
+          and "项目修改范围约束" in ctx and "同分组既有记录" in ctx,
+          f"{name} / {out_dir.name}")
+    wd = server.project_workdir(board)
+    safe = server.safe_dirname("../ hazards:?")
+    check("分组产物目录与防穿越",
+          (not wd or str(out_dir).startswith(wd))
+          and out_dir.name == "SMOKE-3" and out_dir.parent.name == "客户端"
+          and all(ch not in safe for ch in ("/", "\\", "..", ":", "?")),
+          str(out_dir))
+    try:
+        a = server.resolve_stage_agent("plan")
+        p, bf, of = server.build_ai_team_stage_prompt(
+            board, "wb_ctx_smoke", "plan", server.STAGE_BY_ID["plan"], a,
+            "分组归档自检", "", {"issue_key": "SMOKE-3", "module": "客户端"},
+            wd, [], 0, 1, "")
+        brief = bf.read_text(encoding="utf-8")
+        check("所有 Agent 任务单与协调提示词带项目/分组身份",
+              brief.startswith(f"# 【{name}｜客户端｜SMOKE-3】")
+              and f"项目文件夹：{wd}" in p and f"本会话归档目录：{out_dir}" in p
+              and f'--project "{wd}"' in p and str(of) == str(out_dir / "plan.md"),
+              str(of.name))
+        bf.unlink(missing_ok=True)
+    except Exception as e:
+        check("所有 Agent 任务单与协调提示词带项目/分组身份", False, str(e)[:120])
+    code, act = req(f"/api/boards/{board}/activity")
+    with server.wb_connect() as c:
+        acols = {r["name"] for r in c.execute("PRAGMA table_info(flow_attempts)")}
+    check("按分组汇总的 Agent 执行记录接口",
+          code == 200 and "module" in acols and isinstance(act.get("modules"), list)
+          and (not act["modules"] or "attempts" in act["modules"][0]),
+          f"{code} / {len(act.get('modules', []))} 分组")
+
     # 10. 启动/停止/备份脚本与落档文档齐全
     files = ["start.bat", "stop.bat", "backup.bat", "docs/阶段2B-上线前必测与落档报告.md"]
     check("启动/停止/备份与落档文件", all((ROOT / f).is_file() for f in files), ",".join(f for f in files if not (ROOT / f).is_file()))

@@ -487,6 +487,10 @@
         </div>
       </div>
       <div class="panel" style="margin-top:14px">
+        <h3>🗂 分组归档记录（所有 Agent 通用）</h3>
+        <div id="activity-box" class="muted">加载中…</div>
+      </div>
+      <div class="panel" style="margin-top:14px">
         <h3>最近流程事件与 Hermes 事件</h3>
         ${recentEvents.length ? recentEvents.map((e) => `
           <div class="list-row">
@@ -518,6 +522,30 @@
         <span>exit ${r.exit_code}</span><span style="white-space:pre-wrap">${esc(r.output.slice(0, 180))}</span></div>`).join("")
         : "尚未手动触发派发；流程引擎会自动派发各阶段任务。";
     }).catch(() => {});
+    api(`/api/boards/${encodeURIComponent(state.slug)}/activity`).then((d) => {
+      const box = $("#activity-box");
+      if (!box) return;
+      const mods = d.modules || [];
+      if (!mods.length) {
+        box.innerHTML = `<div class="muted">暂无执行记录。派发后各 Agent 的工作记录会按「项目 → 分组」汇总在此，产物归档目录为 <code>${esc(d.workdir || "（未绑定项目文件夹）")}/&lt;分组&gt;/&lt;编号&gt;/</code>。</div>`;
+        return;
+      }
+      box.innerHTML = mods.map((m) => `
+        <div class="activity-group">
+          <div class="activity-head"><b>📁 ${esc(m.module)}</b>
+            <span class="muted">${m.attempts.length} 条执行记录 · 归档目录 <code>${esc(d.workdir || "")}/${esc(m.module)}/&lt;编号&gt;/</code></span></div>
+          ${m.attempts.slice(0, 20).map((a) => `
+            <div class="list-row">
+              <span class="tag tag-blue">${esc(a.issue_key)}</span>
+              <span class="tag">${esc(stageName(a.stage))}</span>
+              <span class="link" data-open="${esc(a.root_task_id)}">${esc(a.title || a.root_task_id)}</span>
+              <span>${esc(a.agent || "")}${a.model ? " · " + esc(a.model) : ""}</span>
+              <span class="muted">${fmtTime(a.created_at)}</span>
+              ${a.artifacts && a.artifacts.length ? `<span class="muted" title="${esc(a.artifacts.map((x) => x.path).join("\n"))}">📄 ${esc(a.artifacts.map((x) => x.filename).join(", "))}</span>` : ""}
+            </div>`).join("")}
+        </div>`).join("");
+      $$("#activity-box [data-open]").forEach((el) => el.addEventListener("click", () => loadDetail(el.dataset.open)));
+    }).catch(() => { $("#activity-box").textContent = "加载归档记录失败"; });
   }
 
   function issueIdByKey(key) {

@@ -285,6 +285,9 @@ def init_wb_db() -> None:
                           ("waiting_question", "TEXT NOT NULL DEFAULT ''")):
             if col not in fcols:
                 c.execute("ALTER TABLE flow_cards ADD COLUMN " + col + " " + decl)
+        acols = {r["name"] for r in c.execute("PRAGMA table_info(flow_attempts)")}
+        if "module" not in acols:
+            c.execute("ALTER TABLE flow_attempts ADD COLUMN module TEXT NOT NULL DEFAULT '未分类'")
 
 
 def flow_event(slug: str, root_id: str, stage: str, kind: str, detail: str = "") -> None:
@@ -353,6 +356,83 @@ def scope_block(slug: str) -> str:
     lines += [
         "- 所有环节（策划、实施、评审、验收）必须遵守上述边界；评审与验收需把「是否越界」列为必查项。",
         "- 若需求包含范围外内容，只输出交接清单与接口约定，不得修改范围外文件；否则本阶段视为不通过。",
+    ]
+    return "\n".join(lines)
+
+
+def board_display_name(slug: str) -> str:
+    """读项目显示名（Hermes board.json 的 name），用于所有 Agent 的归属上下文。"""
+    meta_file = board_dir(slug) / "board.json"
+    if meta_file.is_file():
+        try:
+            return str(json.loads(meta_file.read_text(encoding="utf-8")).get("name") or "").strip() or slug
+        except Exception:
+            pass
+    return slug
+
+
+def safe_dirname(raw: str) -> str:
+    """把项目分组名/编号规范成可安全用作目录名的片段。"""
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(raw or "").strip())
+    s = s.strip(" .")
+    if s in ("", ".", ".."):
+        return "未分类"
+    return s[:60]
+
+
+def stage_project_dir(slug: str, module: str, issue_key: str) -> Path:
+    """所有 Agent 共用的归档目录：<项目文件夹>/<分组>/<业务卡编号>/。
+
+    各 CLI 的执行 cwd 与产物都落在这里，会话与文件自然按「项目 → 分组」归类；
+    仍位于 project_workdir 之下，兼容 declared_artifacts 的目录越界校验。
+    """
+    wd = project_workdir(slug)
+    base = Path(wd) if wd else (TMP_DIR / f"aiteam-{slug}")
+    return base / safe_dirname(module) / safe_dirname(issue_key)
+
+
+def module_context_summary(slug: str, module: str, exclude_root_id: str = "") -> str:
+    """只汇总同分组内的既有业务卡与交付物，避免每个独立会话全量检索项目。"""
+    with wb_connect() as c:
+        rows = c.execute(
+            "SELECT root_task_id,title,stage,current_task_id FROM flow_cards "
+            "WHERE board_slug=? AND module=? AND root_task_id!=? ORDER BY updated_at DESC LIMIT 6",
+            (slug, module, exclude_root_id)).fetchall()
+    if not rows:
+        return "（本分组暂无其他业务卡记录，本会话为该分组新增内容）"
+    lines = []
+    for r in rows:
+        arts = stage_artifacts(slug, r["current_task_id"] or "") if r["current_task_id"] else []
+        paths = "；".join(a["path"] for a in arts[:2])
+        lines.append(f"- {r['root_task_id']}｜{r['title']}（当前环节：{r['stage']}）"
+                     + (f"｜交付物：{paths}" if paths else ""))
+    return "\n".join(lines)
+
+
+def project_context_block(slug: str, module: str, root_id: str = "", issue_key: str = "") -> str:
+    """所有已配置 Agent 共用的「项目 / 分组」身份块，注入每个独立会话的开头。
+
+    无论由哪个 Agent 执行，任务单都自带项目名、分组名、归档目录、修改范围与
+    同分组既有记录，使会话从第一句话起就知道自己属于哪里，不必每次重新解释。
+    """
+    name = board_display_name(slug)
+    mod = safe_dirname(module)
+    wd = project_workdir(slug) or "（未绑定项目文件夹，使用临时目录）"
+    out_dir = stage_project_dir(slug, mod, issue_key or root_id)
+    key = issue_key or root_id
+    lines = [
+        "## 会话归属（项目 / 分组，所有 Agent 通用）",
+        f"- 项目：**{name}**（{slug}）",
+        f"- 分组（模块）：**{mod}**",
+        f"- 项目文件夹：{wd}",
+        f"- 本会话归档目录：{out_dir}",
+        f"- 本会话编号：{key}",
+        "- 本会话为独立会话，但只处理上述项目与分组；所有回答、文件与交付物默认归属此处，不要写到项目外，也不要处理其他项目或分组的需求。",
+        "",
+        scope_block(slug),
+        "",
+        "## 同分组既有记录（按需参考，不要全量检索项目）",
+        module_context_summary(slug, mod, root_id),
     ]
     return "\n".join(lines)
 
@@ -1426,6 +1506,10 @@ def flow_info(slug: str, root_id: str) -> dict[str, Any]:
                 "attempts": [], "events": []}
     d = dict(card)
     d["mode"] = "flow"
+    d["project_name"] = board_display_name(slug)
+    d["module"] = d.get("module") or "未分类"
+    d["issue_key"] = ensure_issue_meta(slug, root_id, d.get("title") or "")["issue_key"]
+    d["artifact_dir"] = str(stage_project_dir(slug, d["module"], d["issue_key"]))
     for a in attempts:
         a.update(attempt_metrics(slug, a["native_task_id"]))
     d["attempts"] = attempts
@@ -1444,6 +1528,42 @@ def flow_info(slug: str, root_id: str) -> dict[str, Any]:
         str(d.get("blocked_reason") or ""), str(d.get("waiting_question") or ""),
         str((cur or {}).get("summary") or ""), str((cur or {}).get("error") or "")]))
     return d
+
+
+def board_activity(slug: str) -> dict[str, Any]:
+    """按「分组 → Agent 执行记录 → 产物」汇总项目下的全部工作留痕。
+
+    不论哪个 Agent 执行，派发都写 flow_attempts.module 与统一归档目录，
+    因此这里能给所有已配置 Agent 一份统一的项目/分组视图。
+    """
+    with wb_connect() as c:
+        cards = {r["root_task_id"]: dict(r) for r in c.execute(
+            "SELECT root_task_id,title,module FROM flow_cards WHERE board_slug=?", (slug,))}
+        keys = {r["task_id"]: r["issue_key"] for r in c.execute(
+            "SELECT task_id,issue_key FROM issue_meta WHERE board_slug=?", (slug,))}
+        rows = c.execute(
+            "SELECT * FROM flow_attempts WHERE board_slug=? ORDER BY id DESC LIMIT 80", (slug,)).fetchall()
+    by_mod: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        a = dict(r)
+        card = cards.get(a["root_task_id"], {})
+        mod = a.get("module") or card.get("module") or "未分类"
+        key = keys.get(a["root_task_id"]) or a["root_task_id"]
+        arts = stage_artifacts(slug, a["native_task_id"])
+        a.update({
+            "module": mod,
+            "issue_key": key,
+            "title": card.get("title") or "",
+            "artifact_dir": str(stage_project_dir(slug, mod, key)),
+            "artifacts": [{"filename": x["filename"], "path": x["path"]} for x in arts[:4]],
+        })
+        by_mod.setdefault(mod, []).append(a)
+    return {
+        "ok": True,
+        "project": board_display_name(slug),
+        "workdir": project_workdir(slug),
+        "modules": [{"module": m, "attempts": v} for m, v in by_mod.items()],
+    }
 
 
 def serialize_task(slug: str, r: sqlite3.Row, c: sqlite3.Connection) -> dict[str, Any]:
@@ -1862,7 +1982,7 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
                                agent: dict[str, Any], card_title: str, card_body: str,
                                meta: dict[str, Any], wd: str, up: list[dict[str, str]],
                                idx: int, round_no: int, extra: str,
-                               model_override: str = "") -> tuple[str, str, str]:
+                               model_override: str = "", module: str = "") -> tuple[str, str, str]:
     """生成独立任务单与 Hermes 协调指令，由本机 ai-team 成员真实执行本阶段。
 
     model_override 为空时用成员模型方案里的主用模型；非空表示人工显式切换，
@@ -1875,17 +1995,22 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
     model = (model_override or "").strip() or options[0]
     switched = bool(model_override) and model != options[0]
     fname = str(runtime.get("deliverable_file") or stage["filename"])
-    project_dir = Path(wd) if wd else (TMP_DIR / f"aiteam-{slug}-{root_id}")
+    module = safe_dirname(module or meta.get("module") or "未分类")
+    project_name = board_display_name(slug)
+    project_dir = stage_project_dir(slug, module, meta["issue_key"])
     project_dir.mkdir(parents=True, exist_ok=True)
     out_file = project_dir / fname
     brief_file = TMP_DIR / f"aiteam-brief-{slug}-{root_id}-{stage_id}-r{round_no}.md"
-    brief = f"""# {stage['name']} · 任务单（{meta['issue_key']} 第 {round_no} 轮）
+    ctx = project_context_block(slug, module, root_id, meta["issue_key"])
+    brief = f"""# 【{project_name}｜{module}｜{meta['issue_key']}】{stage['name']} · 任务单（第 {round_no} 轮）
+
+{ctx}
 
 ## 原始需求（用户原话）
 {card_title}
 {card_body}
 
-## 项目文件夹
+## 本会话归档目录
 {project_dir}
 所有交付文件写入此目录，产物文件名：{fname}
 
@@ -1895,8 +2020,6 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
 
 ## 本阶段职责
 {agent.get('role') or stage['role']}
-
-{scope_block(slug)}
 
 ## 本阶段必须交付
 {stage['deliverable']}
@@ -1909,19 +2032,23 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
     brief_file.write_text(brief, encoding="utf-8")
     sandbox = cfg.get("docs_sandbox", "read-only")
     timeout = int(cfg.get("timeout") or 1800)
-    runner_cmd = (f'python "{AI_TEAM_RUNNER}" --role {role} --project "{project_dir}" '
+    anchor = wd or str(project_dir.parent.parent)
+    # 会话工作目录统一锚定到项目文件夹（各 CLI/桌面端按此归档会话），
+    # 产物仍写入「项目/分组/编号/」子目录，兼顾项目全貌可读与分组归档。
+    runner_cmd = (f'python "{AI_TEAM_RUNNER}" --role {role} --project "{anchor}" '
                   f'--brief "{brief_file}" --out "{out_file}" --sandbox {sandbox} --timeout {timeout} '
                   f'--model "{model}"')
     if role == "workbuddy":
         post = f"""3. runner 只生成带 `WB-` 编号的 WorkBuddy 任务单（`brief_only=true`）。按 `%LOCALAPPDATA%/hermes/skills/ai-team/SKILL.md`「WorkBuddy 桌面复核」执行：
    - 用 Hermes 的 computer_use 捕获 WorkBuddy 桌面端，确认真实窗口；必要时启动 `D:\\Software\\WorkBuddy\\WorkBuddy.exe`；
+   - **先把 WorkBuddy 的工作空间切到项目分组锚点 `{anchor}`**（左侧分组按工作目录归类，切换后本会话记录才会归到「{project_name}」对应的分组下，不要留在临时目录）；
    - 点击「新建任务」，确认输入框为空，**模型选择器明确选择 `{model}`**（本次指定模型，与 SKILL.md 默认 `hy4.1flash` 不一致时以此为准）；若 `{model}` 不可用、显示额度耗尽或需要授权，**立即停止本阶段并报告**，不选自动或其他模型；
-   - 只填入任务单内容、核对编号与模型后发送一次，最多等三分钟，不自动重发；
+   - 只填入任务单内容（首行已带「{project_name}｜{module}｜{meta['issue_key']}」归属标记）、核对编号与模型后发送一次，最多等三分钟，不自动重发；
    - 读取带相同编号的助手最终答复，核对底部模型标签为 `{model}`，把复核意见、需求遗漏、边界回归与建议用例、实际模型与可见积分消耗写入 `{out_file}`。
 4. 核对 `{out_file}` 存在且非空，调用 kanban_complete，传入 artifacts=["{fname}"] 与一行结果摘要。"""
     else:
         note = "（评审给出 pass / needs_changes 结论）" if role == "review" else ""
-        post = f"""3. 核对 `{out_file}` 存在且非空（runner 已把成员正文写入该文件）。
+        post = f"""3. 核对 `{out_file}` 存在且非空（runner 已把成员正文写入该文件，会话归档目录为 `{project_dir}`，对应项目「{project_name}」的分组「{module}」）。
 4. 调用 kanban_complete，传入 artifacts=["{fname}"] 与一行结果摘要{note}。"""
     prompt = f"""你是 {APP_NAME} 的协调者，负责把业务卡 {meta['issue_key']} 的第 {idx + 1}/4 个环节（{stage['name']}，第 {round_no} 轮）交给指定的本机 ai-team 成员执行。
 
@@ -1930,10 +2057,11 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
 - 指定成员：{runtime.get('tool') or agent.get('display_name')}（成员模型方案主用 {options[0]}，来源 Hermes skill ai-team）
 - 本次指定模型：`{model}`{'（人工显式切换，原主用 ' + options[0] + '）' if switched else '（成员模型方案主用模型）'}；若该模型额度耗尽或不可用，立即停止并报告，等待人工处理
 - 已生成的任务单：{brief_file}
-- 项目文件夹：{project_dir}
+- 项目文件夹：{anchor}
+- 本会话归档目录：{project_dir}
 - 期望产物：{out_file}
 
-{scope_block(slug)}
+{ctx}
 
 ## 执行步骤（必须按顺序）
 1. 用终端执行：{runner_cmd}
@@ -1965,6 +2093,10 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
             card_title, card_body = root["title"], root["body"] or ""
     meta = ensure_issue_meta(slug, root_id, card_title)
     wd = project_workdir(slug)
+    module = safe_dirname(card.get("module") or meta.get("module") or "未分类")
+    project_name = board_display_name(slug)
+    out_dir = stage_project_dir(slug, module, meta["issue_key"])
+    ctx = project_context_block(slug, module, root_id, meta["issue_key"])
     up = upstream_artifacts(slug, root_id, stage_id)
     idx = STAGE_IDS.index(stage_id)
     runtime = agent.get("runtime") or {}
@@ -1972,25 +2104,26 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
     if local_runtime and load_ai_team_config().get("enabled", True):
         prompt, _, _ = build_ai_team_stage_prompt(
             slug, root_id, stage_id, stage, agent, card_title, card_body,
-            meta, wd, up, idx, round_no, extra or "", model_override=model_override)
-        title = f"[{meta['issue_key']}] {stage['name']} · {runtime.get('tool') or agent.get('display_name') or profile_name} · {card_title[:36]}"
+            meta, wd, up, idx, round_no, extra or "", model_override=model_override,
+            module=module)
+        title = f"[{project_name}/{module}/{meta['issue_key']}] {stage['name']} · {runtime.get('tool') or agent.get('display_name') or profile_name} · {card_title[:36]}"
     else:
         role_text = agent.get("role") or stage["role"]
         prompt = f"""你是游戏研发流程中的「{stage['name']}」阶段执行 Agent（{agent.get('display_name') or profile_name}）。
 本任务由 {APP_NAME} 自动派发，属于业务卡 {meta['issue_key']} 的第 {idx + 1}/4 个环节（第 {round_no} 轮）。
 
+{ctx}
+
 ## 原始需求（用户原话）
 {card_title}
 {card_body}
 
-## 项目文件夹
-{wd or '（未绑定项目文件夹，产物使用当前工作目录）'}
-所有交付文件请写入项目文件夹，不要写到临时 scratch。
+## 本会话归档目录
+{out_dir}
+所有交付文件请写入此目录（位于项目文件夹 `{wd or '当前工作目录'}` 下），不要写到临时 scratch。
 
 ## 本阶段职责
 {role_text}
-
-{scope_block(slug)}
 
 ## 上游已通过的交付物（请务必先读取）
 """ + ("\n".join(f"- [{u['stage']}] {u['filename']} -> {u['path']}" for u in up)
@@ -2006,7 +2139,7 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
 否则 Hermes 不会把文件登记为持久附件，下游环节就收不到你的交付物。
 只完成本阶段职责，不要越权执行后续环节，不要修改或删除其他阶段的文件。
 """
-        title = f"[{meta['issue_key']}] {stage['name']} · {card_title[:48]}"
+        title = f"[{project_name}/{module}/{meta['issue_key']}] {stage['name']} · {card_title[:48]}"
     key = f"wb:{slug}:{root_id}:{stage_id}:r{round_no}:{int(time.time())}"
     args = ["kanban", "--board", slug, "create", title,
             "--assignee", profile_name, "--idempotency-key", key, "--json"]
@@ -2040,9 +2173,9 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
     with wb_connect() as c:
         c.execute(
             "INSERT OR IGNORE INTO flow_attempts(board_slug,root_task_id,stage,round,native_task_id,"
-            "agent,model,provider,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            "agent,model,provider,module,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
             (slug, root_id, stage_id, round_no, nid, agent.get("id") or profile_name,
-             model, provider, int(time.time())),
+             model, provider, module, int(time.time())),
         )
     return nid
 
@@ -2314,6 +2447,10 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- GET /api ---
     def api_get(self, path: str, query: dict[str, list[str]]) -> None:
+        m = re.fullmatch(r"/api/boards/([^/]+)/activity", path)
+        if m:
+            self.json(board_activity(urllib.parse.unquote(m.group(1))))
+            return
         if path == "/api/archived-boards":
             self.json({"ok": True, "boards": archived_boards()})
             return
