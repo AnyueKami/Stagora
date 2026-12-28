@@ -1326,7 +1326,7 @@
         <div class="agent-section-head"><h2>⚡ 本机执行通道（ai-team）</h2>
           <div><button class="btn btn-mini" id="at-check" type="button">检测本机运行时</button>
             <label class="radio-row" style="font-size:12px"><input id="at-enabled" type="checkbox"${at.enabled ? " checked" : ""}/> 启用</label></div></div>
-        <div class="field-note" style="margin-bottom:10px">启用且绑定后，四个环节由 Hermes 协调调用本机 ai-team 成员（Codex / Reasonix / OpenCode plan / WorkBuddy）按成员模型方案执行；成员失败、额度耗尽、空输出、成员擅自切换模型或需授权时立即暂停，<b>不自动换模型、不代写</b>。关闭或解绑时回退为 Hermes 原生 profile 派发（此时不支持单卡切换模型）。<br/>
+        <div class="field-note" style="margin-bottom:10px">启用且绑定后，四个环节由工作台直连调用本机 ai-team 成员（Codex / Reasonix / OpenCode plan / WorkBuddy CLI）按成员模型方案执行；成员失败、额度耗尽、空输出、成员擅自切换模型或需授权时立即暂停，<b>不自动换模型、不代写</b>。关闭或解绑时回退为 Hermes 原生 profile 派发（此时不支持单卡切换模型）。<br/>
           当前：<b>${at.bound ? "✅ 四环节已绑定本机成员（直连执行，无需 Hermes 协调者模型）" : "⚠ 未绑定，回退走 Hermes 原生 profile"}</b></div>
         <div class="at-grid">
           ${(at.members || []).map((m) => `<div class="at-member${m.ok ? "" : " at-off"}">

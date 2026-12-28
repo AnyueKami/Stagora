@@ -43,7 +43,7 @@
     },
     {
       "id": "workbuddy",
-      "display_name": "WorkBuddy 桌面端 · 验收复核",
+      "display_name": "WorkBuddy CLI · 验收复核",
       "hermes_profile": "default",
       "role": "",
       "model": "hy4.1flash",

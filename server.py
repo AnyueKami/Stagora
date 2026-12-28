@@ -772,7 +772,7 @@ def save_flow_templates(items: list[dict[str, Any]]) -> list[dict[str, str]]:
 # ---------------------------------------------------------------------------
 # 成员默认模型与 Hermes ai-team skill 的 scripts/team.py 常量保持一致。
 # 工作台不修改用户原有 skill；switchable 表示「不改 skill 也能真正切模型」：
-#   workbuddy -> 由协调提示词指定 WorkBuddy 桌面端的模型选择器（computer_use 核对标签）
+#   workbuddy -> 由 ai_team_runner 调用 WorkBuddy 内置 codebuddy -p，--model 可控
 #   docs      -> ai_team_runner 直接拼 codex.exe 命令，-m 可控
 #   code/review -> team.py 常量锁定并带前置校验，切换会被 skill 拒绝，故只允许登记、不允许切换
 AI_TEAM_ROLES = ("docs", "code", "review", "workbuddy")
@@ -783,7 +783,7 @@ AI_TEAM_DEFAULT_MODELS = {
 AI_TEAM_SWITCHABLE = {"docs": True, "code": False, "review": False, "workbuddy": True}
 AI_TEAM_ROLE_LABELS = {
     "docs": "Codex · 策划文档", "code": "Reasonix · 实施开发",
-    "review": "OpenCode plan · 代码评审", "workbuddy": "WorkBuddy 桌面端 · 验收复核",
+    "review": "OpenCode plan · 代码评审", "workbuddy": "WorkBuddy CLI · 验收复核",
 }
 
 
@@ -998,7 +998,7 @@ def ai_team_status(deep: bool = False) -> dict[str, Any]:
          "ok": bool(reasonix and reasonix.is_file()), "path": str(reasonix)},
         {"role": "review", "label": "OpenCode plan · 代码评审",
          "ok": opencode.is_file(), "path": str(opencode)},
-        {"role": "workbuddy", "label": "WorkBuddy 桌面端 · 验收复核",
+        {"role": "workbuddy", "label": "WorkBuddy CLI · 验收复核",
          "ok": wb.is_file(), "path": str(wb)},
     ]
     for m in members:
