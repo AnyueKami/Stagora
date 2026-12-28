@@ -25,8 +25,14 @@
   const FLOW_STATUS_TAG = {
     draft: ["tag", "未启动"], queued: ["tag tag-blue", "排队中"],
     running: ["tag tag-purple", "执行中"], waiting_human: ["tag tag-orange", "待人工验收"],
-    done: ["tag tag-green", "已验收"], blocked: ["tag tag-red", "阻塞"],
+    done: ["tag tag-green", "阶段完成"], blocked: ["tag tag-red", "阻塞"],
     waiting_input: ["tag tag-orange", "等待人工回复"],
+  };
+  // 阶段完成（done）的文案按阶段区分：② 完成只是「实施完成」，不代表验收通过
+  const FLOW_DONE_LABEL = { plan: "方案完成", impl: "实施完成", review: "评审完成", verify: "验收通过" };
+  const flowStatusTag = (f) => {
+    if (f && f.stage_status === "done") return ["tag tag-green", FLOW_DONE_LABEL[f.stage] || "阶段完成"];
+    return FLOW_STATUS_TAG[f && f.stage_status] || ["tag", ""];
   };
   const KIND_LABEL = {
     created: "创建", claimed: "领取", attached: "持久附件", completed: "完成",
@@ -330,7 +336,7 @@
     const isFlow = f.mode === "flow";
     const prioCls = PRIORITY_TAG[x.priority_label] || "tag";
     const [stCls, stText] = STATUS_TAG[x.status] || ["tag", x.status];
-    const [flCls, flText] = FLOW_STATUS_TAG[f.stage_status] || ["tag", ""];
+    const [flCls, flText] = flowStatusTag(f);
     const activeRun = x.runs.slice().reverse().find((r) => r.status === "running");
     const agentName = isFlow && f.current_agent ? agentLabel(f.current_agent) : (activeRun?.profile || x.assignee);
     const stepIdx = stages().findIndex((s) => s.id === f.stage);
@@ -739,7 +745,7 @@
     const f = x.flow || {};
     const isFlow = f.mode === "flow";
     const [tagCls, tagText] = STATUS_TAG[x.status] || ["tag", x.status];
-    const [flCls, flText] = FLOW_STATUS_TAG[f.stage_status] || ["tag", ""];
+    const [flCls, flText] = flowStatusTag(f);
     const tabs = [["detail", "详情"], ["stages", `阶段进度 (${(f.attempts || []).length})`],
       ["artifacts", `本卡附件 (${x.attachments.length})`], ["timeline", `时间线 (${x.events.length})`],
       ["runs", `运行记录 (${x.runs.length})`], ["comments", `讨论 (${x.comments.length})`]];
