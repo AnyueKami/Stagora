@@ -2,9 +2,9 @@
 """Stagora（序场）· Hermes 之上的本地 Web 服务（游戏研发四环节流程版）
 
 零外部依赖，仅使用 Python 标准库。
-数据源：Hermes 原生 Kanban（HERMES_HOME/kanban/boards/<slug>/kanban.db、board.json、attachments）。
-工作台自有元数据：data/workbench.db（业务卡阶段进度、编号、全局阶段分配审计）、data/agents.json（工程级 Agent 注册表）。
-执行：通过 hermes CLI 创建原生任务并派发，保持与 Gateway dispatcher 一致的权威状态。
+数据源：Hermes 原生 Kanban（HERMES_HOME/kanban/boards/<slug>/kanban.db、board.json、attachments）仅作项目/看板工具与历史兼容。
+工作台自有元数据：data/workbench.db（业务卡阶段进度、编号、执行记录、全局阶段分配审计）、data/agents.json（工程级 Agent 注册表）。
+执行：ai-team 直连成员 CLI（ai_team_runner.py），Hermes 不跑协调者模型；关闭绑定时才回退到 Hermes Profile 原生任务。
 仅监听 127.0.0.1，供本机浏览器操作。
 """
 
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import os
 import re
@@ -71,28 +72,28 @@ STAGE_DEFS: list[dict[str, str]] = [
         "id": "plan", "name": "① 策划方案", "short": "策划",
         "hint": "输出方案/策划文档 + 验收标准 + 测试用例",
         "role": "负责需求拆解与方案编写。输出一份 Markdown 方案文档，必须包含：目标与范围、规则/技术实现方案、可逐条判定的验收标准清单、测试用例表（编号/前置条件/步骤/预期结果）、异常与边界情况。只出文档，不开始实施。",
-        "deliverable": "一份 Markdown 方案文档（含验收标准与测试用例），写入项目文件夹并通过 kanban_complete(artifacts=[...]) 声明。",
+        "deliverable": "一份 Markdown 方案文档（含验收标准与测试用例），写入本会话归档目录。",
         "filename": "plan.md",
     },
     {
         "id": "impl", "name": "② 实施开发", "short": "实施",
         "hint": "按已通过的方案实现并交付产物",
         "role": "负责按策划方案实施。严格依据上游方案与验收标准完成实现，把代码/资源写入项目文件夹，并输出实现说明（含变更清单与自测结果）。",
-        "deliverable": "实现产物 + 实现说明文档，写入项目文件夹并通过 kanban_complete(artifacts=[...]) 声明。",
+        "deliverable": "实现产物 + 实现说明文档，写入本会话归档目录。",
         "filename": "implementation.md",
     },
     {
         "id": "review", "name": "③ 代码评审", "short": "评审",
         "hint": "评审实现与方案一致性，输出评审结论",
         "role": "负责独立评审。对照上游方案、验收标准与实施产物，检查功能一致性、边界条件、缺陷与可维护性问题，输出评审报告（含问题清单与 pass / needs_changes 结论）。不直接修改实现代码。",
-        "deliverable": "评审报告 Markdown（含问题清单与明确结论），写入项目文件夹并通过 kanban_complete(artifacts=[...]) 声明。",
+        "deliverable": "评审报告 Markdown（含问题清单与明确结论），写入本会话归档目录。",
         "filename": "review.md",
     },
     {
         "id": "verify", "name": "④ 验收测试", "short": "验收",
         "hint": "按验收标准执行测试并输出验收报告",
         "role": "负责最终验收测试。按方案中的验收标准与测试用例逐条验证实施产物，记录每条结果和证据，输出验收测试报告（含通过/不通过结论、未通过项与复现步骤）。",
-        "deliverable": "验收测试报告 Markdown（逐条覆盖验收标准与测试用例，给出明确结论），写入项目文件夹并通过 kanban_complete(artifacts=[...]) 声明。",
+        "deliverable": "验收测试报告 Markdown（逐条覆盖验收标准与测试用例，给出明确结论），写入本会话归档目录。",
         "filename": "verify-report.md",
     },
 ]
@@ -145,6 +146,9 @@ DISPATCH_LOCK = threading.Lock()
 DISPATCH_HISTORY: list[dict[str, Any]] = []
 FLOW_LOCK = threading.Lock()
 LAST_DISPATCH: dict[str, float] = {}
+# ai-team 直连执行器：Hermes 不再跑协调者模型，阶段任务由 Stagora 直接调度成员 CLI
+EXEC_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stagora-stage")
+DIRECT_EXEC_PREFIX = "local:"
 AGENTS_LOCK = threading.Lock()
 _AGENT_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 
@@ -288,6 +292,8 @@ def init_wb_db() -> None:
         acols = {r["name"] for r in c.execute("PRAGMA table_info(flow_attempts)")}
         if "module" not in acols:
             c.execute("ALTER TABLE flow_attempts ADD COLUMN module TEXT NOT NULL DEFAULT '未分类'")
+        if "error" not in acols:
+            c.execute("ALTER TABLE flow_attempts ADD COLUMN error TEXT NOT NULL DEFAULT ''")
 
 
 def flow_event(slug: str, root_id: str, stage: str, kind: str, detail: str = "") -> None:
@@ -1472,7 +1478,18 @@ def restore_board(slug: str) -> str:
 
 
 def attempt_metrics(slug: str, native_task_id: str) -> dict[str, Any]:
-    """从 Hermes 原生任务与运行记录计算耗时（Hermes 当前未上报 token 成本）。"""
+    """计算单次执行耗时：直连执行读 flow_attempts，历史 Hermes 任务读 kanban 记录。"""
+    if str(native_task_id).startswith(DIRECT_EXEC_PREFIX):
+        try:
+            with wb_connect() as c:
+                r = c.execute("SELECT created_at,ended_at FROM flow_attempts WHERE board_slug=? AND native_task_id=?",
+                              (slug, native_task_id)).fetchone()
+            if not r:
+                return {"elapsed_seconds": 0, "run_count": 0}
+            end = r["ended_at"] or int(time.time())
+            return {"elapsed_seconds": max(0, int(end - (r["created_at"] or end))), "run_count": 1}
+        except Exception:
+            return {"elapsed_seconds": 0, "run_count": 0}
     try:
         with kanban_connect(slug) as c:
             r = c.execute("SELECT created_at,started_at,completed_at FROM tasks WHERE id=?",
@@ -1845,6 +1862,14 @@ def maybe_dispatch(slug: str, max_tasks: int = 4, kind: str = "dispatch") -> Non
 
 def async_dispatch(slug: str, max_tasks: int = 4, kind: str = "dispatch") -> None:
     def worker():
+        with wb_connect() as c:
+            need_hermes = c.execute(
+                "SELECT 1 FROM flow_cards WHERE board_slug=? AND stage_status IN ('queued','running') "
+                "AND (current_task_id IS NULL OR current_task_id NOT LIKE ?) LIMIT 1",
+                (slug, DIRECT_EXEC_PREFIX + "%")).fetchone()
+        if not need_hermes:
+            # 全链路直连执行，无需 Hermes dispatcher 介入
+            return
         code, output = run_hermes(
             ["kanban", "--board", slug, "dispatch", "--max", str(max_tasks)], timeout=600
         )
@@ -1939,9 +1964,22 @@ def declared_artifacts(slug: str, native_task_id: str) -> list[dict[str, Any]]:
 
 
 def stage_artifacts(slug: str, native_task_id: str) -> list[dict[str, Any]]:
-    """某次阶段运行的全部可用交付物：Hermes 持久附件 + 事件声明的项目文件（去同名）。"""
+    """某次阶段运行的全部可用交付物：直连执行读归档目录，历史任务读 Hermes 附件 + 事件声明。"""
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
+    if str(native_task_id).startswith(DIRECT_EXEC_PREFIX):
+        with wb_connect() as c:
+            r = c.execute("SELECT root_task_id,module FROM flow_attempts WHERE board_slug=? AND native_task_id=?",
+                          (slug, native_task_id)).fetchone()
+        if r:
+            key = ensure_issue_meta(slug, r["root_task_id"], "")["issue_key"]
+            folder = stage_project_dir(slug, r["module"] or "未分类", key)
+            if folder.is_dir():
+                for f in sorted(folder.iterdir()):
+                    if f.is_file():
+                        out.append({"filename": f.name, "path": str(f),
+                                    "size": f.stat().st_size, "source": "local"})
+        return out
     base = board_dir(slug) / "attachments" / native_task_id
     if base.is_dir():
         for f in sorted(base.iterdir()):
@@ -2030,48 +2068,82 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
     if extra:
         brief += "\n\n## 退回意见 / 特别说明\n" + extra
     brief_file.write_text(brief, encoding="utf-8")
+    return brief, brief_file, out_file
+
+
+def runner_command(role: str, anchor: str, brief_file: Path, out_file: Path,
+                   cfg: dict[str, Any], model: str) -> str:
+    """拼接 Stagora 直连成员 CLI 的命令（不经过 Hermes 协调者）。"""
     sandbox = cfg.get("docs_sandbox", "read-only")
     timeout = int(cfg.get("timeout") or 1800)
-    anchor = wd or str(project_dir.parent.parent)
-    # 会话工作目录统一锚定到项目文件夹（各 CLI/桌面端按此归档会话），
-    # 产物仍写入「项目/分组/编号/」子目录，兼顾项目全貌可读与分组归档。
-    runner_cmd = (f'python "{AI_TEAM_RUNNER}" --role {role} --project "{anchor}" '
-                  f'--brief "{brief_file}" --out "{out_file}" --sandbox {sandbox} --timeout {timeout} '
-                  f'--model "{model}"')
-    if role == "workbuddy":
-        post = f"""3. runner 只生成带 `WB-` 编号的 WorkBuddy 任务单（`brief_only=true`）。按 `%LOCALAPPDATA%/hermes/skills/ai-team/SKILL.md`「WorkBuddy 桌面复核」执行：
-   - 用 Hermes 的 computer_use 捕获 WorkBuddy 桌面端，确认真实窗口；必要时启动 `D:\\Software\\WorkBuddy\\WorkBuddy.exe`；
-   - **先把 WorkBuddy 的工作空间切到项目分组锚点 `{anchor}`**（左侧分组按工作目录归类，切换后本会话记录才会归到「{project_name}」对应的分组下，不要留在临时目录）；
-   - 点击「新建任务」，确认输入框为空，**模型选择器明确选择 `{model}`**（本次指定模型，与 SKILL.md 默认 `hy4.1flash` 不一致时以此为准）；若 `{model}` 不可用、显示额度耗尽或需要授权，**立即停止本阶段并报告**，不选自动或其他模型；
-   - 只填入任务单内容（首行已带「{project_name}｜{module}｜{meta['issue_key']}」归属标记）、核对编号与模型后发送一次，最多等三分钟，不自动重发；
-   - 读取带相同编号的助手最终答复，核对底部模型标签为 `{model}`，把复核意见、需求遗漏、边界回归与建议用例、实际模型与可见积分消耗写入 `{out_file}`。
-4. 核对 `{out_file}` 存在且非空，调用 kanban_complete，传入 artifacts=["{fname}"] 与一行结果摘要。"""
-    else:
-        note = "（评审给出 pass / needs_changes 结论）" if role == "review" else ""
-        post = f"""3. 核对 `{out_file}` 存在且非空（runner 已把成员正文写入该文件，会话归档目录为 `{project_dir}`，对应项目「{project_name}」的分组「{module}」）。
-4. 调用 kanban_complete，传入 artifacts=["{fname}"] 与一行结果摘要{note}。"""
-    prompt = f"""你是 {APP_NAME} 的协调者，负责把业务卡 {meta['issue_key']} 的第 {idx + 1}/4 个环节（{stage['name']}，第 {round_no} 轮）交给指定的本机 ai-team 成员执行。
+    return (f'python "{AI_TEAM_RUNNER}" --role {role} --project "{anchor}" '
+            f'--brief "{brief_file}" --out "{out_file}" --sandbox {sandbox} --timeout {timeout} '
+            f'--model "{model}"')
 
-**严格约束：禁止你自己代写本阶段交付物，禁止用其他模型或 profile 替代失败成员。模型只能由人工在工作台显式切换后重新派发，你不得自行降级、改用自动选择或换成员。**
 
-- 指定成员：{runtime.get('tool') or agent.get('display_name')}（成员模型方案主用 {options[0]}，来源 Hermes skill ai-team）
-- 本次指定模型：`{model}`{'（人工显式切换，原主用 ' + options[0] + '）' if switched else '（成员模型方案主用模型）'}；若该模型额度耗尽或不可用，立即停止并报告，等待人工处理
-- 已生成的任务单：{brief_file}
-- 项目文件夹：{anchor}
-- 本会话归档目录：{project_dir}
-- 期望产物：{out_file}
-
-{ctx}
-
-## 执行步骤（必须按顺序）
-1. 用终端执行：{runner_cmd}
-2. 读取 runner 输出的 JSON。若 `ok=false`、报错、空输出、出现模型切换或需要授权，**立即停止本阶段**，调用 kanban 工具将本任务置为 blocked 并在结果里写明具体原因，不要换模型、不要代写。
-{post}
-
-**artifacts 只能写文件名，不要带任何路径**（例如 artifacts=["{fname}"]）；否则 Hermes 不会登记为持久附件，下游环节收不到交付物。
-只完成本阶段职责，不要越权执行后续环节，不要修改或删除其他阶段的文件。
-"""
-    return prompt, brief_file, out_file
+def _execute_local_stage(slug: str, root_id: str, stage_id: str, round_no: int,
+                         nid: str, cmd: str, out_file: Path, model: str,
+                         anchor: str, timeout: int) -> None:
+    """后台直连执行单个阶段；结果与错误写回 workbench.db，不依赖 Hermes worker。"""
+    now = int(time.time())
+    with wb_connect() as c:
+        c.execute("UPDATE flow_cards SET stage_status='running',updated_at=? "
+                  "WHERE board_slug=? AND root_task_id=? AND current_task_id=?",
+                  (now, slug, root_id, nid))
+    flow_event(slug, root_id, stage_id, "stage_running", f"直连执行 {model}")
+    try:
+        p = subprocess.run(cmd, shell=True, cwd=anchor or None, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout + 120)
+        raw = (p.stdout or "").strip().splitlines()
+        info: dict[str, Any] = {}
+        for line in reversed(raw):
+            if line.strip().startswith("{"):
+                try:
+                    info = json.loads(line)
+                    break
+                except Exception:
+                    continue
+        ok = (p.returncode == 0 and bool(info.get("ok"))
+              and out_file.is_file() and out_file.stat().st_size > 0)
+        err = str(info.get("error") or "").strip()
+        if not ok and not err:
+            err = (p.stderr or "").strip()[-600:] or f"成员执行失败（exit {p.returncode}）"
+        summary = str(info.get("message") or out_file.name if ok else err)[:600]
+        ended = int(time.time())
+        with wb_connect() as c:
+            c.execute("UPDATE flow_attempts SET decision=?,summary=?,error=?,ended_at=? "
+                      "WHERE board_slug=? AND native_task_id=?",
+                      ("pass" if ok else "fail", summary, "" if ok else err[:1000],
+                       ended, slug, nid))
+            if ok:
+                c.execute("UPDATE flow_cards SET stage_status='done',blocked_reason='',"
+                          "waiting_question='',updated_at=? "
+                          "WHERE board_slug=? AND root_task_id=? AND current_task_id=?",
+                          (ended, slug, root_id, nid))
+            else:
+                c.execute("UPDATE flow_cards SET stage_status='blocked',blocked_reason=?,"
+                          "updated_at=? WHERE board_slug=? AND root_task_id=? AND current_task_id=?",
+                          (err[:1000], ended, slug, root_id, nid))
+        if ok:
+            flow_event(slug, root_id, stage_id, "stage_passed", summary)
+        else:
+            mark_blocked(slug, root_id, stage_id, err[:800])
+    except subprocess.TimeoutExpired:
+        err = f"成员执行超时（>{timeout}s）"
+        ended = int(time.time())
+        with wb_connect() as c:
+            c.execute("UPDATE flow_attempts SET decision='fail',error=?,ended_at=? "
+                      "WHERE board_slug=? AND native_task_id=?", (err, ended, slug, nid))
+        mark_blocked(slug, root_id, stage_id, err)
+    except Exception as e:
+        err = f"直连执行器异常: {type(e).__name__}: {e}"[:1000]
+        ended = int(time.time())
+        with wb_connect() as c:
+            c.execute("UPDATE flow_attempts SET decision='fail',error=?,ended_at=? "
+                      "WHERE board_slug=? AND native_task_id=?", (err, ended, slug, nid))
+        flow_event(slug, root_id, stage_id, "error", err)
+        mark_blocked(slug, root_id, stage_id, err)
 
 
 def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: int,
@@ -2101,15 +2173,39 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
     idx = STAGE_IDS.index(stage_id)
     runtime = agent.get("runtime") or {}
     local_runtime = bool(runtime.get("kind"))
-    if local_runtime and load_ai_team_config().get("enabled", True):
-        prompt, _, _ = build_ai_team_stage_prompt(
+    cfg = load_ai_team_config()
+    direct = bool(local_runtime and cfg.get("enabled", True))
+    if direct:
+        brief, brief_file, out_file = build_ai_team_stage_prompt(
             slug, root_id, stage_id, stage, agent, card_title, card_body,
             meta, wd, up, idx, round_no, extra or "", model_override=model_override,
             module=module)
-        title = f"[{project_name}/{module}/{meta['issue_key']}] {stage['name']} · {runtime.get('tool') or agent.get('display_name') or profile_name} · {card_title[:36]}"
-    else:
-        role_text = agent.get("role") or stage["role"]
-        prompt = f"""你是游戏研发流程中的「{stage['name']}」阶段执行 Agent（{agent.get('display_name') or profile_name}）。
+        role = str(runtime.get("role") or bound_role_for_stage(stage_id))
+        model = (model_override or "").strip() or role_model_options(role)[0]
+        provider = ""
+        anchor = wd or str(out_file.parent.parent.parent)
+        cmd = runner_command(role, anchor, brief_file, out_file, cfg, model)
+        nid = DIRECT_EXEC_PREFIX + uuid.uuid4().hex[:12]
+        with wb_connect() as c:
+            c.execute(
+                "INSERT OR IGNORE INTO flow_attempts(board_slug,root_task_id,stage,round,native_task_id,"
+                "agent,model,provider,module,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (slug, root_id, stage_id, round_no, nid, agent.get("id") or profile_name,
+                 model, provider, module, int(time.time())),
+            )
+        with wb_connect() as c:
+            c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',current_task_id=?,"
+                      "current_agent=?,updated_at=? WHERE board_slug=? AND root_task_id=?",
+                      (stage_id, nid, agent.get("id") or profile_name, int(time.time()),
+                       slug, root_id))
+        flow_event(slug, root_id, stage_id, "stage_dispatched",
+                   f"直连派发 {runtime.get('tool') or agent.get('display_name')} · {model}")
+        EXEC_POOL.submit(_execute_local_stage, slug, root_id, stage_id, round_no,
+                         nid, cmd, out_file, model, anchor, int(cfg.get("timeout") or 1800))
+        return nid
+    # 高级回退通道：关闭 ai-team 绑定时才创建 Hermes 原生任务（需要 Hermes Profile 模型）
+    role_text = agent.get("role") or stage["role"]
+    prompt = f"""你是游戏研发流程中的「{stage['name']}」阶段执行 Agent（{agent.get('display_name') or profile_name}）。
 本任务由 {APP_NAME} 自动派发，属于业务卡 {meta['issue_key']} 的第 {idx + 1}/4 个环节（第 {round_no} 轮）。
 
 {ctx}
@@ -2127,10 +2223,10 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
 
 ## 上游已通过的交付物（请务必先读取）
 """ + ("\n".join(f"- [{u['stage']}] {u['filename']} -> {u['path']}" for u in up)
-          if up else "（无上游产物，本阶段为首环节）")
-        if extra:
-            prompt += "\n\n## 退回意见 / 特别说明\n" + extra
-        prompt += f"""
+      if up else "（无上游产物，本阶段为首环节）")
+    if extra:
+        prompt += "\n\n## 退回意见 / 特别说明\n" + extra
+    prompt += f"""
 
 ## 本阶段必须交付
 {stage['deliverable']}
@@ -2139,7 +2235,7 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
 否则 Hermes 不会把文件登记为持久附件，下游环节就收不到你的交付物。
 只完成本阶段职责，不要越权执行后续环节，不要修改或删除其他阶段的文件。
 """
-        title = f"[{project_name}/{module}/{meta['issue_key']}] {stage['name']} · {card_title[:48]}"
+    title = f"[{project_name}/{module}/{meta['issue_key']}] {stage['name']} · {card_title[:48]}"
     key = f"wb:{slug}:{root_id}:{stage_id}:r{round_no}:{int(time.time())}"
     args = ["kanban", "--board", slug, "create", title,
             "--assignee", profile_name, "--idempotency-key", key, "--json"]
@@ -2244,7 +2340,7 @@ def advance_stage(slug: str, card: sqlite3.Row, native_status_row: sqlite3.Row) 
         return
     atts = stage_artifacts(slug, card["current_task_id"])
     if not atts:
-        reason = f"「{STAGE_BY_ID[stage_id]['name']}」已结束但未声明持久交付物（需 kanban_complete(artifacts=[...])）"
+        reason = f"「{STAGE_BY_ID[stage_id]['name']}」已结束但未产出持久交付物"
         mark_blocked(slug, card["root_task_id"], stage_id, reason)
         return
     summary = (native_status_row["result"] or "").strip()
@@ -2306,6 +2402,16 @@ def flow_tick() -> None:
             if not nid:
                 continue
             try:
+                if str(nid).startswith(DIRECT_EXEC_PREFIX):
+                    st = card["stage_status"]
+                    if st in ("queued", "running", "waiting_input"):
+                        continue
+                    if st == "done":
+                        advance_stage(slug, card, {"status": "done", "result": ""})
+                        continue
+                    if st == "blocked":
+                        continue
+                    continue
                 with kanban_connect(slug) as c:
                     nr = c.execute("SELECT status,result FROM tasks WHERE id=?", (nid,)).fetchone()
                 if not nr:

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Stagora（序场）· 本机 ai-team 执行通道
 
-由 Hermes 在阶段任务中调用，负责把 ai-team skill 的四个成员接成可审计的执行单元：
+由 Stagora 直接调用，负责把四个成员接成可审计的执行单元（无 Hermes 协调者模型）：
   - docs   -> Codex CLI (gpt-6.3-astra)
   - code   -> Reasonix CLI (deepseek-v4.1-flash)
   - review -> OpenCode CLI plan 模式 (opencode/hy4-flash-free)
-  - workbuddy -> 生成带 WB- 编号的任务单，交给 Hermes computer_use 发送
+  - workbuddy -> WorkBuddy 内置 codebuddy CLI -p 非交互模式
 
-Hermes 仍负责协调、汇总与 kanban 状态流转；本脚本不替代失败成员，也不改用户原有 skill。
+Hermes 只作为看板/项目工具；本脚本不替代失败成员，也不改用户原有 skill。
 """
 
 from __future__ import annotations
@@ -92,6 +92,41 @@ def build_env(sandbox: str, timeout: int) -> dict[str, str]:
     return env
 
 
+def find_workbuddy_cli() -> Path | None:
+    """定位 WorkBuddy 内置 codebuddy CLI（非交互 -p 模式）。
+
+    优先读 ai-team.json 的 workbuddy_cli / workbuddy_bin_dir；
+    否则在安装目录 versions/*/resources/app.asar.unpacked/cli/bin/codebuddy 中取最新版本。
+    """
+    try:
+        cfg = json.loads(AI_TEAM_JSON.read_text(encoding="utf-8"))
+    except Exception:
+        cfg = {}
+    raw = str(cfg.get("workbuddy_cli") or "").strip()
+    if raw and Path(raw).is_file():
+        return Path(raw)
+    roots = []
+    bin_dir = str(cfg.get("workbuddy_bin_dir") or "").strip()
+    if bin_dir:
+        roots.append(Path(bin_dir))
+    roots += [Path("D:/Software/WorkBuddy"),
+              LOCAL / "Programs" / "WorkBuddy",
+              Path("C:/Program Files/WorkBuddy")]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        cands = sorted(root.glob("versions/*/resources/app.asar.unpacked/cli/bin/codebuddy"),
+                       key=lambda p: p.parts[-3], reverse=True)
+        for p in cands:
+            if p.is_file():
+                return p
+        for name in ("codebuddy", "codebuddy.cmd", "cbc", "cbc.cmd"):
+            p = root / "bin" / name
+            if p.is_file():
+                return p
+    return None
+
+
 def looks_failed(role: str, text: str) -> tuple[bool, str]:
     """识别 team.py 已知失败特征，避免把空输出或「待确认」当成有效交付。"""
     s = (text or "").strip()
@@ -129,14 +164,22 @@ def main() -> int:
     brief = a.brief.resolve()
     out = a.out.resolve()
     model = (a.model or "").strip() or ROLE_MODEL[a.role]
+    wb_cli = find_workbuddy_cli() if a.role == "workbuddy" else None
     result: dict[str, object] = {
         "ok": False, "role": a.role, "model": model,
         "team_script": str(TEAM_PY), "project": str(root),
         "output_file": str(out), "sandbox": a.sandbox,
         "codex_bin": str(find_codex_bin_dir() or ""),
+        "workbuddy_cli": str(wb_cli or ""),
     }
 
-    if not TEAM_PY.is_file():
+    if a.role == "workbuddy":
+        if not wb_cli:
+            result["error"] = ("未找到 WorkBuddy codebuddy CLI；请在 data/ai-team.json 里配置 "
+                               "workbuddy_cli 指向本机 codebuddy 可执行文件")
+            print(json.dumps(result, ensure_ascii=False))
+            return 2
+    elif not TEAM_PY.is_file():
         result["error"] = f"未找到 ai-team skill: {TEAM_PY}"
         print(json.dumps(result, ensure_ascii=False))
         return 2
@@ -170,7 +213,11 @@ def main() -> int:
     task = brief.read_text(encoding="utf-8-sig").strip()
     codex_dir = find_codex_bin_dir()
     stdin_data = None
-    if a.role == "docs" and codex_dir:
+    if a.role == "workbuddy":
+        # WorkBuddy 内置 codebuddy CLI 支持 -p 非交互执行，不再需要 Hermes computer_use 点桌面端。
+        cmd = [str(wb_cli), "-p", "--model", model,
+               "--permission-mode", "dontAsk", "--output-format", "text", task]
+    elif a.role == "docs" and codex_dir:
         # team.py 的 docs 分支依赖 WindowsApps 目录 glob（本机受权限限制），
         # 这里按其完全等价的参数与模型常量直接调用已解析的 codex.exe。
         cmd = [str(codex_dir / "codex.exe"), "exec", "--ephemeral",
@@ -202,17 +249,6 @@ def main() -> int:
         return p.returncode or 1
 
     text = (p.stdout or "").strip()
-    if a.role == "workbuddy":
-        # team.py 只生成任务单，不执行；Hermes 需通过 computer_use 发送并核实回复
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(text + "\n", encoding="utf-8")
-        result["ok"] = True
-        result["brief_only"] = True
-        result["bytes"] = out.stat().st_size
-        result["message"] = "已生成 WorkBuddy 任务单，请 Hermes 用 computer_use 发送并核实带同编号的最终答复，再把复核报告写入 " + str(out)
-        print(json.dumps(result, ensure_ascii=False))
-        return 0
-
     bad, reason = looks_failed(a.role, text)
     if bad:
         result["error"] = reason

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import time
 import urllib.error
@@ -167,13 +168,17 @@ def main() -> int:
           and server.looks_like_quota("429 insufficient_quota") and not server.looks_like_quota("正常完成"))
     try:
         a = server.resolve_stage_agent("verify")
+        pick = rm.get("workbuddy", {}).get("model") or "hy4.1flash"
         p, bf, _ = server.build_ai_team_stage_prompt(
             board, "wb_model_smoke", "verify", server.STAGE_BY_ID["verify"], a,
             "模型方案自检", "", {"issue_key": "SMOKE-1"}, "", [], 3, 1, "",
-            model_override=rm.get("workbuddy", {}).get("model") or "hy4.1flash")
+            model_override=pick)
         brief = bf.read_text(encoding="utf-8")
-        check("任务单与 runner 注入指定模型", "--model" in p and "## 本次指定模型" in brief
-              and "模型选择器明确选择" in p and "不得自动改用其他模型" in brief)
+        rc = server.runner_command("workbuddy", "", bf, server.TMP_DIR / "x.md",
+                                   server.load_ai_team_config(), pick)
+        check("任务单与 runner 注入指定模型", "--model" in rc and "## 本次指定模型" in brief
+              and pick in brief and "不得自动改用其他模型" in brief
+              and "kanban_complete" not in p)
         bf.unlink(missing_ok=True)
     except Exception as e:
         check("任务单与 runner 注入指定模型", False, str(e)[:120])
@@ -195,10 +200,14 @@ def main() -> int:
             board, "wb_pool_smoke", "plan", server.STAGE_BY_ID["plan"], a,
             "成员池自检", "", {"issue_key": "SMOKE-2"}, "", [], 0, 1, "")
         brief = bf.read_text(encoding="utf-8")
+        rc = server.runner_command(rt.get("role") or "", "", bf, server.TMP_DIR / "x.md",
+                                   server.load_ai_team_config(),
+                                   rm.get("workbuddy", {}).get("model") or "hy4.1flash")
         check("四环节分配所选成员真实生效",
               code == 200 and rt.get("role") == "workbuddy"
-              and "--role workbuddy" in p and "指定成员：WorkBuddy 桌面端 · 验收复核" in p
-              and (rm.get("workbuddy", {}).get("model") or "") in brief)
+              and "--role workbuddy" in rc
+              and (rm.get("workbuddy", {}).get("model") or "") in brief
+              and "kanban_complete" not in p)
         bf.unlink(missing_ok=True)
     except Exception as e:
         check("四环节分配所选成员真实生效", False, str(e)[:120])
@@ -253,10 +262,11 @@ def main() -> int:
             "分组归档自检", "", {"issue_key": "SMOKE-3", "module": "客户端"},
             wd, [], 0, 1, "")
         brief = bf.read_text(encoding="utf-8")
+        rc = server.runner_command("docs", wd, bf, of, server.load_ai_team_config(), "")
         check("所有 Agent 任务单与协调提示词带项目/分组身份",
               brief.startswith(f"# 【{name}｜客户端｜SMOKE-3】")
-              and f"项目文件夹：{wd}" in p and f"本会话归档目录：{out_dir}" in p
-              and f'--project "{wd}"' in p and str(of) == str(out_dir / "plan.md"),
+              and f"项目文件夹：{wd}" in brief and f"本会话归档目录：{out_dir}" in brief
+              and f'--project "{wd}"' in rc and str(of) == str(out_dir / "plan.md"),
               str(of.name))
         bf.unlink(missing_ok=True)
     except Exception as e:
@@ -268,6 +278,90 @@ def main() -> int:
           code == 200 and "module" in acols and isinstance(act.get("modules"), list)
           and (not act["modules"] or "attempts" in act["modules"][0]),
           f"{code} / {len(act.get('modules', []))} 分组")
+
+    # 9b. 直连执行：无 Hermes 协调者模型、WorkBuddy CLI 分支可用
+    import subprocess
+    import ai_team_runner
+    wb_cli = ai_team_runner.find_workbuddy_cli()
+    check("WorkBuddy 内置 CLI 可定位", bool(wb_cli and wb_cli.is_file()), str(wb_cli or ""))
+    rc_wb = server.runner_command("workbuddy", wd, bf, of, server.load_ai_team_config(), "hy4-preview")
+    check("直连命令不含 Hermes 协调提示词", "--role workbuddy" in rc_wb
+          and "--model" in rc_wb and "kanban_complete" not in rc_wb)
+    if wb_cli and wb_cli.is_file():
+        brief_smoke = server.TMP_DIR / "aiteam-brief-smoke.md"
+        brief_smoke.write_text("# smoke\n", encoding="utf-8")
+        chk = subprocess.run(
+            [sys.executable, str(ROOT / "ai_team_runner.py"), "--role", "workbuddy",
+             "--project", wd, "--brief", str(brief_smoke), "--out", str(of), "--check"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+        try:
+            j = json.loads(chk.stdout.strip().splitlines()[-1])
+        except Exception:
+            j = {}
+        check("WorkBuddy CLI 前置检查通过", chk.returncode == 0 and j.get("ok") is True
+              and bool(j.get("workbuddy_cli")))
+        brief_smoke.unlink(missing_ok=True)
+
+    # 9c. 直连执行端到端（stub runner，不调用真实模型，不创建 Hermes 协调者任务）
+    stub = server.TMP_DIR / "smoke-stub-runner.py"
+    stub.write_text(
+        "import argparse, json, pathlib\n"
+        "ap = argparse.ArgumentParser()\n"
+        "ap.add_argument('--out', required=True)\n"
+        "a, _ = ap.parse_known_args()\n"
+        "p = pathlib.Path(a.out); p.parent.mkdir(parents=True, exist_ok=True)\n"
+        "p.write_text('STUB DELIVERABLE\\n', encoding='utf-8')\n"
+        "print(json.dumps({'ok': True, 'message': 'stub'}, ensure_ascii=False))\n",
+        encoding="utf-8")
+    orig_runner = server.AI_TEAM_RUNNER
+    rid = ""
+    try:
+        server.AI_TEAM_RUNNER = stub
+        code, d = req(f"/api/boards/{board}/issues",
+                      {"title": "SMOKE 直连端到端", "module": "未分类", "auto_start": False})
+        rid = d.get("task_id") if code == 201 else ""
+        # 暂停该卡，避免运行中的服务推进器抢先派发下一环节（stub 之外不触发真实模型）
+        with server.wb_connect() as c:
+            c.execute("UPDATE flow_cards SET paused=1 WHERE board_slug=? AND root_task_id=?", (board, rid))
+            card = c.execute("SELECT * FROM flow_cards WHERE board_slug=? AND root_task_id=?",
+                             (board, rid)).fetchone()
+        nid = server.create_stage_task(board, dict(card), "plan", 1)
+        with server.kanban_connect(board) as c:
+            native = c.execute("SELECT COUNT(*) FROM tasks WHERE id=?", (nid,)).fetchone()[0]
+        status = ""
+        for _ in range(40):
+            time.sleep(0.25)
+            with server.wb_connect() as c:
+                row = c.execute("SELECT stage_status FROM flow_cards WHERE board_slug=? AND root_task_id=?",
+                                (board, rid)).fetchone()
+            status = row["stage_status"] if row else ""
+            if status in ("done", "blocked", "waiting_input"):
+                break
+        atts = server.stage_artifacts(board, nid)
+        with server.wb_connect() as c:
+            er = c.execute("SELECT error FROM flow_attempts WHERE native_task_id=?", (nid,)).fetchone()
+        check("直连端到端执行（零 Hermes 协调任务）",
+              bool(rid) and nid.startswith(server.DIRECT_EXEC_PREFIX) and native == 0
+              and status == "done" and any(a["filename"] == "plan.md" for a in atts),
+              f"status={status} nid={nid} err={(er['error'] if er else '')[:160]}")
+    except Exception as e:
+        check("直连端到端执行（零 Hermes 协调任务）", False, str(e)[:120])
+    finally:
+        server.AI_TEAM_RUNNER = orig_runner
+        stub.unlink(missing_ok=True)
+        if rid:
+            with server.wb_connect() as c:
+                row = c.execute("SELECT issue_key FROM issue_meta WHERE board_slug=? AND task_id=?",
+                                (board, rid)).fetchone()
+                for t in ("issue_meta", "local_comments"):
+                    c.execute(f"DELETE FROM {t} WHERE board_slug=? AND task_id=?", (board, rid))
+                for t in ("flow_events", "flow_cards", "flow_attempts"):
+                    c.execute(f"DELETE FROM {t} WHERE board_slug=? AND root_task_id=?", (board, rid))
+            if row and str(row["issue_key"]).startswith("SMOKE-"):
+                artifact_dir = server.stage_project_dir(board, "未分类", row["issue_key"])
+                wd = Path(server.project_workdir(board) or "").resolve()
+                if wd and wd in artifact_dir.resolve().parents:
+                    shutil.rmtree(artifact_dir, ignore_errors=True)
 
     # 10. 启动/停止/备份脚本与落档文档齐全
     files = ["start.bat", "stop.bat", "backup.bat", "docs/阶段2B-上线前必测与落档报告.md"]

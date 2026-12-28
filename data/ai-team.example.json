@@ -4,6 +4,8 @@
   "docs_sandbox": "read-only",
   "timeout": 1800,
   "codex_bin_dir": "",
+  "workbuddy_cli": "",
+  "workbuddy_bin_dir": "",
   "workbuddy_model": "hy4.1flash",
   "role_models": {
     "docs": { "model": "gpt-6.3-astra", "fallbacks": [] },

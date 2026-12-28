@@ -1327,7 +1327,7 @@
           <div><button class="btn btn-mini" id="at-check" type="button">检测本机运行时</button>
             <label class="radio-row" style="font-size:12px"><input id="at-enabled" type="checkbox"${at.enabled ? " checked" : ""}/> 启用</label></div></div>
         <div class="field-note" style="margin-bottom:10px">启用且绑定后，四个环节由 Hermes 协调调用本机 ai-team 成员（Codex / Reasonix / OpenCode plan / WorkBuddy）按成员模型方案执行；成员失败、额度耗尽、空输出、成员擅自切换模型或需授权时立即暂停，<b>不自动换模型、不代写</b>。关闭或解绑时回退为 Hermes 原生 profile 派发（此时不支持单卡切换模型）。<br/>
-          当前：<b>${at.bound ? "✅ 四环节已绑定本机成员" : "⚠ 未绑定，实际走 Hermes 原生 profile（WorkBuddy 桌面复核不在链路上）"}</b></div>
+          当前：<b>${at.bound ? "✅ 四环节已绑定本机成员（直连执行，无需 Hermes 协调者模型）" : "⚠ 未绑定，回退走 Hermes 原生 profile"}</b></div>
         <div class="at-grid">
           ${(at.members || []).map((m) => `<div class="at-member${m.ok ? "" : " at-off"}">
             <span class="dot${m.ok ? "" : " off"}"></span>
@@ -1356,7 +1356,7 @@
 
       <div class="agent-section">
         <div class="agent-section-head"><h2>🎯 四环节成员分配（全局）</h2><span class="muted">每个环节从工程级 Agent 池里选 1 个成员</span></div>
-        <div class="field-note" style="margin-bottom:8px">选中的成员就是<b>该环节的实际执行者</b>：任务单、协调提示词与 runner 都会跟着换成这个成员及其模型方案；改完所有项目立即生效。${at.bound ? "" : " ⚠ 本机执行通道未绑定，当前回退为 Hermes Profile 派发。"}</div>
+        <div class="field-note" style="margin-bottom:8px">选中的成员就是<b>该环节的实际执行者</b>：任务单与 runner 的 <code>--role</code> / <code>--model</code> 都会跟着换成这个成员及其模型方案；改完所有项目立即生效。${at.bound ? "" : " ⚠ 本机执行通道未绑定，当前回退为 Hermes Profile 派发。"}</div>
         <div class="agent-assign-grid">
           ${st.map((s) => `<div class="form-row"><label for="sa-${esc(s.id)}">${esc(s.name)}</label>
             <select id="sa-${esc(s.id)}" class="select" title="${esc(curLabel(sa[s.id] || ""))}">${stageOpts(sa[s.id] || "")}</select>
