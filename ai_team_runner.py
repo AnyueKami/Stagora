@@ -127,6 +127,45 @@ def find_workbuddy_cli() -> Path | None:
     return None
 
 
+def find_node_bin() -> Path | None:
+    """定位 node.exe：Windows 上 codebuddy 是无扩展名 Node 脚本，必须经 node 启动。"""
+    try:
+        cfg = json.loads(AI_TEAM_JSON.read_text(encoding="utf-8"))
+        raw = str(cfg.get("node_bin") or "").strip()
+        if raw and Path(raw).is_file():
+            return Path(raw)
+    except Exception:
+        pass
+    for exe in (LOCAL / ".workbuddy" / "binaries" / "node" / "versions",
+                Path("D:/Software/WorkBuddy")):
+        if exe.is_dir():
+            cands = sorted(exe.glob("*/node.exe"), reverse=True)
+            if cands:
+                return cands[0]
+    for cand in (Path("C:/Program Files/nodejs/node.exe"),):
+        if cand.is_file():
+            return cand
+    import shutil
+    found = shutil.which("node")
+    return Path(found) if found else None
+
+
+def workbuddy_command(wb_cli: Path, model: str, task: str) -> list[str] | None:
+    """拼 WorkBuddy CLI 非交互命令；无扩展名的 Node 脚本经 node.exe 启动，避免 WinError 193。"""
+    args = ["-p", "--model", model, "--permission-mode", "dontAsk",
+            "--output-format", "text", task]
+    suffix = wb_cli.suffix.lower()
+    if suffix in (".exe", ".cmd", ".bat"):
+        return [str(wb_cli)] + args
+    head = wb_cli.read_bytes()[:120].lower()
+    if b"node" in head:
+        node = find_node_bin()
+        if not node:
+            return None
+        return [str(node), str(wb_cli)] + args
+    return [str(wb_cli)] + args
+
+
 def looks_failed(role: str, text: str) -> tuple[bool, str]:
     """识别 team.py 已知失败特征，避免把空输出或「待确认」当成有效交付。"""
     s = (text or "").strip()
@@ -187,6 +226,10 @@ def main() -> int:
                                "workbuddy_cli 指向本机 codebuddy 可执行文件")
             print(json.dumps(result, ensure_ascii=False))
             return 2
+        if not workbuddy_command(wb_cli, model, ""):
+            result["error"] = "未找到 node.exe，无法启动 WorkBuddy codebuddy 脚本；请在 data/ai-team.json 配置 node_bin"
+            print(json.dumps(result, ensure_ascii=False))
+            return 2
     elif not TEAM_PY.is_file():
         result["error"] = f"未找到 ai-team skill: {TEAM_PY}"
         print(json.dumps(result, ensure_ascii=False))
@@ -223,8 +266,12 @@ def main() -> int:
     stdin_data = None
     if a.role == "workbuddy":
         # WorkBuddy 内置 codebuddy CLI 支持 -p 非交互执行，不再需要 Hermes computer_use 点桌面端。
-        cmd = [str(wb_cli), "-p", "--model", model,
-               "--permission-mode", "dontAsk", "--output-format", "text", task]
+        # Windows 上 bin/codebuddy 是无扩展名 Node 脚本，必须经 node.exe 启动。
+        cmd = workbuddy_command(wb_cli, model, task)
+        if not cmd:
+            result["error"] = "未找到 node.exe，无法启动 WorkBuddy codebuddy 脚本；请在 data/ai-team.json 配置 node_bin"
+            print(json.dumps(result, ensure_ascii=False))
+            return 2
     elif a.role == "docs" and codex_dir:
         # team.py 的 docs 分支依赖 WindowsApps 目录 glob（本机受权限限制），
         # 这里按其完全等价的参数与模型常量直接调用已解析的 codex.exe。

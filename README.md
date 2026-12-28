@@ -55,7 +55,7 @@ python server.py
 
 停止用 `stop.bat`，备份用 `backup.bat`（同时打包 `data/` 与 Hermes 看板/附件）。
 
-自检（需服务在线、且本机至少建了一个项目）：`python tests/phase2b_smoke.py`，共 42 项，不绑定任何具体项目或具体配置。
+自检（需服务在线、且本机至少建了一个项目）：`python tests/phase2b_smoke.py`，共 43 项，不绑定任何具体项目或具体配置。
 
 ## 使用方式
 

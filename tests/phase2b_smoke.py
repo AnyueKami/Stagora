@@ -312,6 +312,14 @@ def main() -> int:
             j = {}
         check("WorkBuddy CLI 前置检查通过", chk.returncode == 0 and j.get("ok") is True
               and bool(j.get("workbuddy_cli")))
+        cmd = ai_team_runner.workbuddy_command(wb_cli, "hy4-preview", "")
+        probe = subprocess.run((cmd[:2] + ["--version"]) if cmd else [],
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=30) if cmd else None
+        check("WorkBuddy CLI 经 node 可执行（不调用模型）",
+              bool(cmd) and probe is not None and probe.returncode == 0
+              and bool((probe.stdout or "").strip()),
+              f"cmd={cmd[:2] if cmd else ''} err={(probe.stderr or '')[:120] if probe else ''}")
         brief_smoke.unlink(missing_ok=True)
 
     # 9c. 直连执行端到端（stub runner，不调用真实模型，不创建 Hermes 协调者任务）
