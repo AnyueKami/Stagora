@@ -442,6 +442,140 @@ def main() -> int:
                 if wd and wd in artifact_dir.resolve().parents:
                     shutil.rmtree(artifact_dir, ignore_errors=True)
 
+    # 9d. ③/④ 报告结论判定与自动退回（纯文本 + stub，不调用真实模型）
+    reject_doc = ("# 验收测试报告\n| 项目 | 内容 |\n"
+                  "| **验收结论** | **不通过（FAIL），退回实施阶段修复** |\n"
+                  "## 十一、最终验收判定\n| **综合验收** | **不通过（FAIL）** |\n"
+                  "**最终处理建议：退回实施阶段，修复 P0 缺陷后重新提测。**\n")
+    review_doc = "# 代码评审报告\n\n## 结论：**needs_changes**\n\n存在 2 个 P0 缺陷。\n"
+    pass_doc = ("# 验收测试报告\n| **验收结论** | **通过（PASS）** |\n"
+                "## 结论：PASS\n\n已逐条验收通过。\n")
+    body_only = ("# 报告正文\n| 场景 | 期望 |\n| 余额不足 | 提示「元宝不足」 |\n"
+                 "| FAIL 用例 | 预期失败 |\n"
+                 "有些测试用例写 不通过，或 429 额度耗尽 的描述。\n"
+                 "当前版本不具备验收通过条件。\n| 获取途径基础解析 | 静态通过 |\n")
+    quote_only = "| review.md | 评审结论为 needs_changes，列出 2 项 P0 | 未闭环 |\n"
+    vr, vp, vb, vq = (server.verdict_from_report(x)["verdict"] for x in
+                      (reject_doc, pass_doc, body_only, quote_only))
+    check("评审/验收报告结论行可识别",
+          vr == "reject" and vp == "pass"
+          and server.verdict_from_report(review_doc)["verdict"] == "reject",
+          f"reject={vr} pass={vp} needs_changes={server.verdict_from_report(review_doc)['verdict']}")
+    check("正文关键词与上游引用不误判为结论", vb == "unknown" and vq == "unknown",
+          f"body={vb} quote={vq}")
+    vdir = server.TMP_DIR / "smoke-verdict"
+    vdir.mkdir(parents=True, exist_ok=True)
+    vf = vdir / "review.md"
+    vf.write_text(reject_doc, encoding="utf-8")
+    vatts = [{"filename": "review.md", "path": str(vf)}]
+    fresh = server.stage_report_verdict("review", vatts, int(time.time()))
+    stale = server.stage_report_verdict("review", vatts, int(time.time()) + 10000)
+    check("只采纳本轮新报告（旧产物不重复触发）",
+          fresh["verdict"] == "reject" and stale["verdict"] == "unknown",
+          f"fresh={fresh['verdict']} stale={stale['verdict']}")
+    src_server = (ROOT / "server.py").read_text(encoding="utf-8")
+    check("任务单写明结论行格式", "## 结论行（工作台会读取并据此自动退回）" in src_server
+          and "auto_return_on_verdict" in src_server)
+    cfg_orig = server.FLOW_POLICY_JSON
+    cfg_tmp2 = server.TMP_DIR / "smoke-policy.json"
+    try:
+        server.FLOW_POLICY_JSON = cfg_tmp2
+        p = server.save_flow_policy({"auto_return_on_reject": True, "auto_return_stage": "impl"})
+        bad = False
+        try:
+            server.save_flow_policy({"auto_return_stage": "verify"})
+        except ValueError:
+            bad = True
+        check("自动退回策略开关与目标校验",
+              p["auto_return_on_reject"] is True and p["auto_return_stage"] == "impl" and bad)
+    finally:
+        server.FLOW_POLICY_JSON = cfg_orig
+        cfg_tmp2.unlink(missing_ok=True)
+    vrid = ""
+    orig_create, orig_dispatch, orig_policy = (server.create_stage_task, server.maybe_dispatch,
+                                               server.load_flow_policy)
+    try:
+        code, d = req(f"/api/boards/{board}/issues",
+                      {"title": "SMOKE 结论自动退回", "module": "未分类", "auto_start": False})
+        vrid = d.get("task_id") if code == 201 else ""
+        with server.wb_connect() as c:
+            c.execute("UPDATE flow_cards SET stage='verify',stage_status='done',round=1,paused=1,"
+                      "current_task_id=? WHERE board_slug=? AND root_task_id=?",
+                      ("local:smokeverdict", board, vrid))
+            c.execute("INSERT INTO flow_attempts(board_slug,root_task_id,stage,round,native_task_id,"
+                      "agent,decision,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                      (board, vrid, "verify", 1, "local:smokeverdict", "smoke",
+                       "pass", int(time.time())))
+            c.execute("INSERT INTO flow_attempts(board_slug,root_task_id,stage,round,native_task_id,"
+                      "agent,decision,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                      (board, vrid, "review", 1, "local:smokeverdict-old", "smoke",
+                       "pass", int(time.time())))
+            card = dict(c.execute("SELECT * FROM flow_cards WHERE board_slug=? AND root_task_id=?",
+                                  (board, vrid)).fetchone())
+        server.create_stage_task = lambda *a, **k: "local:smokeverdict2"
+        server.maybe_dispatch = lambda *a, **k: None
+        v = {"verdict": "reject", "evidence": ["验收结论 不通过（FAIL）"],
+             "report": "verify-report.md", "mtime": int(time.time())}
+        ret = server.auto_return_on_verdict(board, card, "verify", v)
+        with server.wb_connect() as c:
+            nr = c.execute("SELECT stage,stage_status,round,current_task_id FROM flow_cards "
+                           "WHERE board_slug=? AND root_task_id=?", (board, vrid)).fetchone()
+            kinds = [r["kind"] for r in c.execute(
+                "SELECT kind FROM flow_events WHERE board_slug=? AND root_task_id=?", (board, vrid))]
+            stale_row = c.execute("SELECT decision FROM flow_attempts WHERE native_task_id=?",
+                                  ("local:smokeverdict-old",)).fetchone()
+            cur_row = c.execute("SELECT decision FROM flow_attempts WHERE native_task_id=?",
+                                ("local:smokeverdict",)).fetchone()
+        check("报告结论不通过时自动退回上游并标记过期产物",
+              ret and nr["stage"] == "impl" and nr["stage_status"] == "running"
+              and nr["round"] == 2 and "auto_returned" in kinds and "stage_rejected" in kinds
+              and stale_row["decision"] == "stale" and cur_row["decision"] != "stale",
+              f"ret={ret} stage={nr['stage']} kinds={kinds}")
+        server.load_flow_policy = lambda: {**orig_policy(), "auto_return_on_reject": False}
+        off = server.auto_return_on_verdict(board, card, "verify", v)
+        check("关闭策略后不自动退回、交还人工", off is False)
+        server.load_flow_policy = orig_policy
+        # 9d-2: 推进器读到 reject 时必须走自动退回，不能写 stage_passed / decision=pass
+        with server.wb_connect() as c:
+            c.execute("UPDATE flow_cards SET stage='verify',stage_status='done',round=1,paused=1,"
+                      "current_task_id=? WHERE board_slug=? AND root_task_id=?",
+                      ("local:smokeverdict", board, vrid))
+            c.execute("UPDATE flow_attempts SET decision='pass' WHERE native_task_id=?",
+                      ("local:smokeverdict",))
+            c.execute("DELETE FROM flow_events WHERE board_slug=? AND root_task_id=?", (board, vrid))
+            card = dict(c.execute("SELECT * FROM flow_cards WHERE board_slug=? AND root_task_id=?",
+                                  (board, vrid)).fetchone())
+        orig_sa, orig_srv = server.stage_artifacts, server.stage_report_verdict
+        server.stage_artifacts = lambda *a, **k: [{"filename": "verify-report.md", "path": str(vf)}]
+        server.stage_report_verdict = lambda *a, **k: v
+        try:
+            server.advance_stage(board, card, {"status": "done", "result": "stub"})
+            with server.wb_connect() as c:
+                nr = c.execute("SELECT stage,round FROM flow_cards WHERE board_slug=? AND root_task_id=?",
+                               (board, vrid)).fetchone()
+                kinds = [r["kind"] for r in c.execute(
+                    "SELECT kind FROM flow_events WHERE board_slug=? AND root_task_id=?", (board, vrid))]
+                dec = c.execute("SELECT decision FROM flow_attempts WHERE native_task_id=?",
+                                ("local:smokeverdict",)).fetchone()
+            check("推进器按报告结论退回而非判通过",
+                  nr["stage"] == "impl" and nr["round"] == 2 and "auto_returned" in kinds
+                  and "stage_passed" not in kinds and dec["decision"] == "rejected",
+                  f"stage={nr['stage']} kinds={kinds} decision={dec['decision']}")
+        finally:
+            server.stage_artifacts, server.stage_report_verdict = orig_sa, orig_srv
+    except Exception as e:
+        check("报告结论不通过时自动退回上游并标记过期产物", False, str(e)[:140])
+    finally:
+        server.create_stage_task, server.maybe_dispatch = orig_create, orig_dispatch
+        server.load_flow_policy = orig_policy
+        if vrid:
+            with server.wb_connect() as c:
+                for t in ("issue_meta", "local_comments"):
+                    c.execute(f"DELETE FROM {t} WHERE board_slug=? AND task_id=?", (board, vrid))
+                for t in ("flow_events", "flow_cards", "flow_attempts"):
+                    c.execute(f"DELETE FROM {t} WHERE board_slug=? AND root_task_id=?", (board, vrid))
+        shutil.rmtree(vdir, ignore_errors=True)
+
     # 10. 启动/停止/备份脚本与落档文档齐全
     files = ["start.bat", "stop.bat", "backup.bat", "docs/阶段2B-上线前必测与落档报告.md"]
     check("启动/停止/备份与落档文件", all((ROOT / f).is_file() for f in files), ",".join(f for f in files if not (ROOT / f).is_file()))

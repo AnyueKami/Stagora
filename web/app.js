@@ -38,6 +38,8 @@
     retried: "重试阶段", error: "推进器异常",
     paused: "已暂停", resumed: "已恢复", question: "人工提问", answered: "人工回复",
     auto_completed: "自动完成", model_switched: "切换成员模型",
+    stage_rejected: "结论不通过", auto_returned: "按结论自动退回",
+    verdict_rejected: "等待人工处理",
   };
 
   const state = {
@@ -587,6 +589,15 @@
           <div class="form-row"><label for="fp-timeout">单阶段预期耗时（秒，用于提示）</label>
             <input id="fp-timeout" class="input" type="number" min="60" max="14400" value="${esc(p.stage_timeout_hint || 1800)}" /></div>
           <div class="form-row"><label class="radio-row"><input id="fp-pause-blocked" type="checkbox"${p.pause_on_blocked ? " checked" : ""} /> 阶段阻塞时自动转为「等待人工回复」并提问</label></div>
+          <div class="form-row"><label class="radio-row"><input id="fp-auto-return" type="checkbox"${p.auto_return_on_reject !== false ? " checked" : ""} /> ③/④ 报告结论不通过时自动退回上游重做</label>
+            <div class="field-note">只读取报告里的结论标识行（结论 / 综合验收 / 验收判定 / 最终处理建议），不受正文「余额不足」「FAIL 用例」等描述影响；超轮次上限或报告未更新时交还人工。</div></div>
+          <div class="form-row"><label for="fp-return-stage">自动退回目标环节</label>
+            <select id="fp-return-stage" class="select">
+              <option value="plan"${p.auto_return_stage === "plan" ? " selected" : ""}>① 策划方案</option>
+              <option value="impl"${p.auto_return_stage === "impl" || !p.auto_return_stage ? " selected" : ""}>② 实施开发（默认）</option>
+              <option value="review"${p.auto_return_stage === "review" ? " selected" : ""}>③ 代码评审</option>
+            </select>
+            <div class="field-note">仅对 ③ 代码评审 / ④ 验收测试生效；目标必须早于触发判定的环节，否则交还人工。</div></div>
         </div>
         <div class="agent-section-actions"><button class="btn btn-primary" id="fp-save" type="button">保存流程策略</button></div>
       </div>
@@ -613,6 +624,8 @@
           max_rounds: Number($("#fp-rounds").value),
           stage_timeout_hint: Number($("#fp-timeout").value),
           pause_on_blocked: $("#fp-pause-blocked").checked,
+          auto_return_on_reject: $("#fp-auto-return").checked,
+          auto_return_stage: $("#fp-return-stage").value,
         })});
         toast("流程策略已保存，所有项目生效");
         await loadFlowSettings();
@@ -771,11 +784,12 @@
         <div class="body-text">${esc(x.body || "（无正文）")}</div>`;
     } else if (state.drawerTab === "stages") {
       const attempts = f.attempts || [];
-      body = `<p class="muted" style="margin-top:0">每个环节都是一块真实的 Hermes 原生任务，顺序串行、上游产物自动传给下游；同一张业务卡始终只占一个看板卡位。</p>
+      body = `<p class="muted" style="margin-top:0">每个环节都直连派发给本机 ai-team 成员，顺序串行、上游产物自动传给下游；③/④ 报告结论不通过时按流程策略自动退回上游，同一张业务卡始终只占一个看板卡位。</p>
         ${stages().map((s, idx) => {
           const list = attempts.filter((a) => a.stage === s.id);
           const cur = list.slice().reverse()[0];
           const stTag = !cur ? ["tag", "未开始"] : cur.decision === "pass" ? ["tag tag-green", "已通过"]
+            : cur.decision === "rejected" ? ["tag tag-red", "结论不通过"]
             : cur.decision === "stale" ? ["tag", "已过期"] : ["tag tag-purple", cur.native_status || "执行中"];
           return `<div class="stage-detail-card">
             <div class="stage-detail-head">

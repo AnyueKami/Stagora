@@ -689,6 +689,9 @@ DEFAULT_FLOW_POLICY: dict[str, Any] = {
     "max_rounds": 3,                # 单卡最大轮次（含首轮），超出需 force=true 才能继续返工
     "pause_on_blocked": True,       # blocked 时自动生成提问，等待人工回复
     "stage_timeout_hint": 1800,     # 单阶段预期耗时（秒），用于界面超时提示
+    # ③ 评审 / ④ 验收报告明确给出「不通过 / needs_changes / FAIL」时，自动退回上游重做
+    "auto_return_on_reject": True,
+    "auto_return_stage": "impl",    # 退回目标阶段；须早于触发判定的阶段
     "updated_at": 0,
 }
 
@@ -712,6 +715,11 @@ def save_flow_policy(p: dict[str, Any]) -> dict[str, Any]:
     if cur.get("auto_complete") not in ("manual", "after_verify"):
         raise ValueError("auto_complete 仅支持 manual 或 after_verify")
     cur["pause_on_blocked"] = bool(cur.get("pause_on_blocked", True))
+    cur["auto_return_on_reject"] = bool(cur.get("auto_return_on_reject", True))
+    target = str(cur.get("auto_return_stage") or "impl").strip()
+    if target not in STAGE_IDS or STAGE_IDS.index(target) >= STAGE_IDS.index("verify"):
+        raise ValueError("auto_return_stage 必须是 ③ 验收判定之前的阶段: " + target)
+    cur["auto_return_stage"] = target
     cur["updated_at"] = int(time.time())
     FLOW_POLICY_JSON.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     return cur
@@ -2038,6 +2046,131 @@ def upstream_artifacts(slug: str, root_id: str, before_stage: str) -> list[dict[
     return out
 
 
+# ③/④ 报告结论判定：只认「结论标识行」，避免正文里的 FAIL/不通过/额度/余额不足等词被误判。
+# 这类误判在真实任务里出现过多次：长报告既会引用上游问题，也会把测试用例写进正文。
+VERDICT_LINE_RE = re.compile(
+    r"结论|综合验收|验收判定|最终判定|最终处理建议|放行|verdict|decision|lgtm", re.I)
+REJECT_RE = re.compile(
+    r"needs[_ -]?changes|request[_ ]?changes|changes requested|reject(?:ed)?|\bFAIL\b|"
+    r"不通过|未通过|不予(?:验收)?放行|不放行|退回(?:实施|策划|重做|修复|阶段)", re.I)
+PASS_RE = re.compile(r"\b(?:PASS|approved|lgtm)\b|(?:^|[^不未])通过(?!\s*条件)", re.I)
+VERDICT_REPORT_RE = re.compile(r"^[\w.\-]+\.(?:md|txt|markdown)$", re.I)
+
+
+def verdict_from_report(text: str) -> dict[str, Any]:
+    """从报告正文中提取本轮明确结论（reject / pass / unknown）与判定依据行。"""
+    reject_lines: list[str] = []
+    pass_lines: list[str] = []
+    for raw in (text or "").splitlines()[:4000]:
+        line = raw.strip()
+        if not line or len(line) > 300 or not VERDICT_LINE_RE.search(line):
+            continue
+        # 形如 `| plan.md | ... |` 的表格行是在引用上游产物，不是本轮结论
+        cells = [x.strip().replace("**", "").replace("`", "")
+                 for x in line.strip().strip("|").split("|")]
+        if cells and VERDICT_REPORT_RE.fullmatch(cells[0]):
+            continue
+        norm = line.replace("**", "").replace("`", "").replace("|", " ").strip()
+        if REJECT_RE.search(norm):
+            reject_lines.append(norm[:220])
+        elif PASS_RE.search(norm):
+            pass_lines.append(norm[:220])
+    if reject_lines:
+        return {"verdict": "reject", "evidence": reject_lines[:3], "pass_lines": pass_lines[:2]}
+    if pass_lines:
+        return {"verdict": "pass", "evidence": pass_lines[:3], "pass_lines": pass_lines[:2]}
+    return {"verdict": "unknown", "evidence": [], "pass_lines": []}
+
+
+def stage_report_verdict(stage_id: str, atts: list[dict[str, Any]],
+                         started_at: int = 0) -> dict[str, Any]:
+    """读本阶段主交付物并判定结论；非 ③/④ 或无有效新报告时返回 unknown（保持原行为）。"""
+    if stage_id not in ("review", "verify"):
+        return {"verdict": "unknown", "evidence": [], "report": "", "mtime": 0}
+    fname = STAGE_BY_ID[stage_id]["filename"]
+    hit = next((a for a in atts if a["filename"] == fname), None)
+    if not hit:
+        return {"verdict": "unknown", "evidence": [], "report": fname, "mtime": 0,
+                "reason": "未找到本阶段主交付物，跳过结论判定"}
+    p = Path(hit["path"])
+    try:
+        mtime = int(p.stat().st_mtime)
+        if started_at and mtime < started_at - 120:
+            return {"verdict": "unknown", "evidence": [], "report": fname, "mtime": mtime,
+                    "reason": "报告未在本轮更新（疑似旧产物），跳过结论判定"}
+        v = verdict_from_report(p.read_text(encoding="utf-8", errors="replace")[:200000])
+    except OSError as e:
+        return {"verdict": "unknown", "evidence": [], "report": fname, "mtime": 0,
+                "reason": f"报告不可读: {type(e).__name__}: {e}"[:200]}
+    v.update({"report": fname, "mtime": mtime, "path": str(p)})
+    return v
+
+
+def auto_return_on_verdict(slug: str, card: dict[str, Any], stage_id: str,
+                           verdict: dict[str, Any]) -> bool:
+    """报告结论不通过时按流程策略自动退回上游；失败/不适合自动处理时交还人工。"""
+    root_id = card["root_task_id"]
+    stage_name = STAGE_BY_ID[stage_id]["name"]
+    policy = load_flow_policy()
+    if not policy.get("auto_return_on_reject", True):
+        flow_event(slug, root_id, stage_id, "verdict_rejected",
+                   "报告结论不通过；流程策略已关闭自动退回，等待人工处理")
+        return False
+    to_stage = str(policy.get("auto_return_stage") or "impl").strip()
+    if to_stage not in STAGE_IDS or STAGE_IDS.index(to_stage) >= STAGE_IDS.index(stage_id):
+        flow_event(slug, root_id, stage_id, "verdict_rejected",
+                   f"自动退回目标 {to_stage} 不合法（须早于 {stage_id}），等待人工处理")
+        return False
+    with wb_connect() as c:
+        last = c.execute("SELECT created_at FROM flow_events WHERE board_slug=? AND root_task_id=? "
+                         "AND kind='auto_returned' ORDER BY id DESC LIMIT 1",
+                         (slug, root_id)).fetchone()
+    if last and int(verdict.get("mtime") or 0) <= int(last["created_at"]):
+        flow_event(slug, root_id, stage_id, "verdict_rejected",
+                   "报告结论仍不通过且未更新，已避免重复自动退回，等待人工处理")
+        return False
+    new_round = int(card["round"]) + 1
+    try:
+        round_guard(card, new_round)
+    except ValueError as e:
+        mark_blocked(slug, root_id, stage_id,
+                     f"「{stage_name}」报告结论不通过，但{e}；请人工确认后退回重做")
+        return False
+    evidence = "；".join(verdict.get("evidence") or [])[:600]
+    reason = (f"由「{stage_name}」报告结论不通过自动退回「{STAGE_BY_ID[to_stage]['name']}」"
+              f"（第 {new_round} 轮）：请按报告清单修复后重走后续环节。\n"
+              f"判定依据（{verdict.get('report') or '本阶段交付物'}）：{evidence}")
+    downstream = STAGE_IDS[STAGE_IDS.index(to_stage) + 1:]
+    if downstream:
+        marks = ",".join("?" for _ in downstream)
+        with wb_connect() as c:
+            c.execute("UPDATE flow_attempts SET decision='stale' WHERE board_slug=? "
+                      "AND root_task_id=? AND stage IN (" + marks + ") "
+                      "AND native_task_id<>?",
+                      (slug, root_id, *downstream, card["current_task_id"]))
+    try:
+        nid = create_stage_task(slug, dict(card), to_stage, new_round, extra=reason)
+    except Exception as e:
+        flow_event(slug, root_id, stage_id, "verdict_rejected",
+                   f"自动退回派发失败，等待人工处理: {type(e).__name__}: {e}"[:400])
+        mark_blocked(slug, root_id, stage_id,
+                     f"「{stage_name}」报告结论不通过，自动退回派发失败: {type(e).__name__}: {e}")
+        return False
+    agent = resolve_stage_agent(to_stage)
+    now = int(time.time())
+    with wb_connect() as c:
+        c.execute("UPDATE flow_cards SET stage=?,stage_status='running',round=?,"
+                  "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
+                  "paused=0,pause_reason='',updated_at=? WHERE board_slug=? AND root_task_id=?",
+                  (to_stage, new_round, nid, agent.get("id") or "default", now, slug, root_id))
+    flow_event(slug, root_id, stage_id, "stage_rejected",
+               f"结论不通过（{verdict.get('report')}）: {evidence[:300]}")
+    flow_event(slug, root_id, to_stage, "auto_returned",
+               f"按「{stage_name}」报告结论自动退回（第 {new_round} 轮）: {evidence[:300]}")
+    maybe_dispatch(slug, 2, "flow-verdict-return")
+    return True
+
+
 AI_TEAM_ROLE_BY_STAGE = {"plan": "docs", "impl": "code", "review": "review", "verify": "workbuddy"}
 
 
@@ -2090,6 +2223,15 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
 ## 上游已通过的交付物（请先读取）
 """ + ("\n".join(f"- [{u['stage']}] {u['filename']} -> {u['path']}" for u in up)
         if up else "（无上游产物，本阶段为首环节）")
+    if stage_id in ("review", "verify"):
+        brief += ("\n\n## 结论行（工作台会读取并据此自动退回）\n"
+                  "报告开头或结尾必须写一行明确结论，且只写一种：\n"
+                  "- 通过：`## 结论：PASS` 或 `| **验收结论** | **通过（PASS）** |`\n"
+                  "- 不通过：`## 结论：needs_changes` 或 "
+                  "`| **验收结论** | **不通过（FAIL），退回实施阶段修复** |`\n"
+                  "工作台只读取含「结论 / 综合验收 / 验收判定 / 最终处理建议」等标识的短行；"
+                  "正文的问题清单、测试用例、「余额不足」等描述不会被当成结论。"
+                  "结论不通过时会按流程策略自动退回上游环节，请在报告里写明必须修复的条目。")
     if extra:
         brief += "\n\n## 退回意见 / 特别说明\n" + extra
     brief_file.write_text(brief, encoding="utf-8")
@@ -2372,6 +2514,27 @@ def advance_stage(slug: str, card: sqlite3.Row, native_status_row: sqlite3.Row) 
         mark_blocked(slug, card["root_task_id"], stage_id, reason)
         return
     summary = (native_status_row["result"] or "").strip()
+    with wb_connect() as c:
+        ar = c.execute("SELECT created_at FROM flow_attempts WHERE board_slug=? AND native_task_id=?",
+                       (slug, card["current_task_id"])).fetchone()
+    verdict = stage_report_verdict(stage_id, atts, int(ar["created_at"]) if ar else 0)
+    if verdict["verdict"] == "reject":
+        evidence = "；".join(verdict.get("evidence") or [])[:600]
+        with wb_connect() as c:
+            c.execute("UPDATE flow_attempts SET decision='rejected',summary=?,ended_at=? "
+                      "WHERE board_slug=? AND native_task_id=?",
+                      (f"报告结论不通过: {evidence}"[:1000], int(time.time()),
+                       slug, card["current_task_id"]))
+        if not auto_return_on_verdict(slug, dict(card), stage_id, verdict):
+            msg = (f"「{STAGE_BY_ID[stage_id]['name']}」报告结论不通过"
+                   f"（{verdict.get('report') or '本阶段交付物'}），未自动退回，等待人工处理")
+            with wb_connect() as c:
+                c.execute("UPDATE flow_cards SET stage_status='waiting_input',blocked_reason=?,"
+                          "waiting_question=?,updated_at=? WHERE board_slug=? AND root_task_id=? "
+                          "AND current_task_id=? AND stage_status='done'",
+                          (msg[:1000], (msg + "\n请查看交付物结论后点「↩ 退回重做」。")[:1500],
+                           int(time.time()), slug, card["root_task_id"], card["current_task_id"]))
+        return
     with wb_connect() as c:
         c.execute("UPDATE flow_attempts SET decision='pass',summary=?,ended_at=? "
                   "WHERE board_slug=? AND native_task_id=?",
