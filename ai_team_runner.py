@@ -217,9 +217,16 @@ def looks_failed(role: str, text: str) -> tuple[bool, str]:
                    "reasonix desktop cli unavailable", "hy4 flash free unavailable"):
         if marker in low:
             return True, "成员前置检查失败: " + marker
+    # 额度/限流错误通常是短错误文本；交付文档正文里也可能出现「额度」「余额不足」
+    # （例如游戏货币/道具需求的验收用例），长文档不能因正文关键词被判为模型故障。
+    is_deliverable = len(s) > 600 and ("#" in s or "|" in s)
+    quota_scope = low if not is_deliverable else "\n".join(
+        ln for ln in low.splitlines()
+        if ln.strip().startswith(("error", "错误", "失败", "http 4", "http 5",
+                                  "quota", "rate limit", "insufficient", "429")))
     for marker in ("quota", "insufficient_quota", "rate limit", "rate_limit",
                    "429", "insufficient credit", "额度", "积分不足", "余额不足"):
-        if marker in low:
+        if marker in quota_scope:
             return True, "成员模型额度/限流不可用（需人工在工作台切换模型）: " + marker
     # 成员把「无法确认模型」写成阻塞声明而非交付物时，不能误判为阶段通过
     for marker in ("阶段状态：阻塞", "无法确认正在使用指定模型", "暂停方案编写",

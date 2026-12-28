@@ -163,8 +163,11 @@ def main() -> int:
     check("成员模型方案接口", len(rm) == 4 and "bind_stages" in st and "bound" in st)
     check("成员模型可切换标记", rm.get("workbuddy", {}).get("switchable") is True
           and rm.get("code", {}).get("switchable") is False)
-    check("四环节动态绑定本机成员", server.stage_runtime("verify").get("role") == "workbuddy"
-          and server.stage_runtime("impl").get("role") == "code")
+    bound_verify, bound_impl = server.bound_role_for_stage("verify"), server.bound_role_for_stage("impl")
+    check("四环节动态绑定本机成员",
+          server.stage_runtime("verify").get("role") == bound_verify
+          and server.stage_runtime("impl").get("role") == bound_impl
+          and bound_verify in server.AI_TEAM_ROLES and bound_impl in server.AI_TEAM_ROLES)
     norm = server.normalize_role_models({"workbuddy": {"model": "m1", "fallbacks": ["m2", "m1", "m2", ""]}})
     check("备用模型规范化去重", norm["workbuddy"]["fallbacks"] == ["m2"])
     check("额度/限流识别", server.looks_like_quota("hy4.1flash 额度已用完")
@@ -197,6 +200,15 @@ def main() -> int:
                 "但上游方案缺失，故停止实施。")
     check("成员阻塞声明不误判为交付", bad and not ok_doc and not neg_bad,
           f"block={why} neg={neg_why}")
+    long_report = ("# RXJH-1｜验收测试报告\n\n## 验收用例逐条结果\n"
+                   "| 用例 | 预期 | 结果 |\n|---|---|---|\n"
+                   "| 余额不足时便捷购买 | 提示并给出获取途径 | 通过 |\n"
+                   "| 双货币同价商品 | 正常扣款 | 通过 |\n\n"
+                   "以上用例覆盖方案中的验收标准，" + "证据与复现步骤见上表。" * 60 + "\n")
+    doc_bad, doc_why = ai_team_runner.looks_failed("docs", long_report)
+    short_bad, _ = ai_team_runner.looks_failed("docs", "Error: 余额不足，请充值后重试")
+    check("长交付文档正文含额度词不误判为模型故障", not doc_bad and short_bad,
+          f"doc={doc_why} len={len(long_report)}")
 
     # 8c. 单一 Agent 体系：工程级池 = ai-team 成员，四环节分配可选且真的生效
     _, ag = req("/api/agents")

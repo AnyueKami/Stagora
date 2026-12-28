@@ -3130,7 +3130,7 @@ class Handler(BaseHTTPRequestHandler):
                     nid = create_stage_task(slug, dict(card), to_stage, new_round, extra=reason)
                     agent = resolve_stage_agent(to_stage)
                     with wb_connect() as c:
-                        c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',round=?,"
+                        c.execute("UPDATE flow_cards SET stage=?,stage_status='running',round=?,"
                                   "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
                                   "paused=0,pause_reason='',updated_at=? "
                                   "WHERE board_slug=? AND root_task_id=?",
@@ -3147,7 +3147,9 @@ class Handler(BaseHTTPRequestHandler):
                                             extra=card["blocked_reason"] or "重试当前阶段")
                     agent = resolve_stage_agent(stage_id)
                     with wb_connect() as c:
-                        c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',round=?,"
+                        # create_stage_task 已提交直连执行器，成员实际在跑；写 running 而不是 queued，
+                        # 避免执行器抢先写 running 后被这里回退、界面长时间显示「排队中」。
+                        c.execute("UPDATE flow_cards SET stage=?,stage_status='running',round=?,"
                                   "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
                                   "paused=0,pause_reason='',updated_at=? "
                                   "WHERE board_slug=? AND root_task_id=?",
