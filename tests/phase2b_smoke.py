@@ -177,11 +177,23 @@ def main() -> int:
         rc = server.runner_command("workbuddy", "", bf, server.TMP_DIR / "x.md",
                                    server.load_ai_team_config(), pick)
         check("任务单与 runner 注入指定模型", "--model" in rc and "## 本次指定模型" in brief
-              and pick in brief and "不得自动改用其他模型" in brief
+              and pick in brief and "无需自行核对模型名称" in brief
               and "kanban_complete" not in p)
         bf.unlink(missing_ok=True)
     except Exception as e:
         check("任务单与 runner 注入指定模型", False, str(e)[:120])
+
+    # 8b-2. 成员把「无法确认模型」写成阻塞声明时不得误判为有效交付
+    import ai_team_runner
+    bad, why = ai_team_runner.looks_failed(
+        "docs", "**阶段状态：阻塞（Blocked）**\n当前无法确认正在使用指定模型 `gpt-6.3-astra`。"
+                "按照本阶段模型约束，暂停方案编写，不自动切换其他模型。")
+    ok_doc, _ = ai_team_runner.looks_failed("docs", "# RXJH-1｜策划方案\n\n## 目标与范围\n...\n")
+    neg_bad, neg_why = ai_team_runner.looks_failed(
+        "code", "# 实施说明\n本阶段运行期间未收到模型不可用 / 额度耗尽 / 需授权的信号，"
+                "但上游方案缺失，故停止实施。")
+    check("成员阻塞声明不误判为交付", bad and not ok_doc and not neg_bad,
+          f"block={why} neg={neg_why}")
 
     # 8c. 单一 Agent 体系：工程级池 = ai-team 成员，四环节分配可选且真的生效
     _, ag = req("/api/agents")
@@ -344,6 +356,19 @@ def main() -> int:
               bool(rid) and nid.startswith(server.DIRECT_EXEC_PREFIX) and native == 0
               and status == "done" and any(a["filename"] == "plan.md" for a in atts),
               f"status={status} nid={nid} err={(er['error'] if er else '')[:160]}")
+        # 9c-2: 直连阶段结束后必须自动推进到下一环节，不能停在 done 中间态
+        with server.wb_connect() as c:
+            c.execute("UPDATE flow_cards SET paused=0 WHERE board_slug=? AND root_task_id=?", (board, rid))
+        server.flow_tick()
+        with server.wb_connect() as c:
+            nr = c.execute("SELECT stage,stage_status,current_task_id FROM flow_cards "
+                           "WHERE board_slug=? AND root_task_id=?", (board, rid)).fetchone()
+            c.execute("UPDATE flow_cards SET paused=1 WHERE board_slug=? AND root_task_id=?", (board, rid))
+        advanced = bool(nr and nr["stage"] == "impl"
+                        and str(nr["current_task_id"]).startswith(server.DIRECT_EXEC_PREFIX))
+        check("直连阶段完成后自动流转下一环节", advanced,
+              f"stage={nr['stage'] if nr else ''} status={nr['stage_status'] if nr else ''} "
+              f"nid={nr['current_task_id'] if nr else ''}")
     except Exception as e:
         check("直连端到端执行（零 Hermes 协调任务）", False, str(e)[:120])
     finally:

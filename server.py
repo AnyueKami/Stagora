@@ -2021,10 +2021,10 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
                                meta: dict[str, Any], wd: str, up: list[dict[str, str]],
                                idx: int, round_no: int, extra: str,
                                model_override: str = "", module: str = "") -> tuple[str, str, str]:
-    """生成独立任务单与 Hermes 协调指令，由本机 ai-team 成员真实执行本阶段。
+    """生成独立任务单，由本机 ai-team 成员直连执行本阶段。
 
     model_override 为空时用成员模型方案里的主用模型；非空表示人工显式切换，
-    会写进任务单、runner 命令与协调提示词，由 Hermes 在桌面端/CLI 核对模型标签。
+    会写进任务单与 runner 命令，由工作台在 CLI 侧指定模型。
     """
     runtime = agent.get("runtime") or {}
     cfg = load_ai_team_config()
@@ -2054,7 +2054,7 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
 
 ## 本次指定模型
 {model}{'（人工显式切换，原主用模型 ' + options[0] + '）' if switched else ''}
-若该模型不可用、额度耗尽或需要授权，**立即停止本阶段并报告**，不得自动改用其他模型；由人工在工作台决定是否切换。
+本阶段由工作台通过 CLI 指定上述模型执行。你只需专注完成本阶段职责并写出交付物；无需自行核对模型名称、授权状态或切换模型。若模型调用失败，由工作台统一处理。
 
 ## 本阶段职责
 {agent.get('role') or stage['role']}
@@ -2126,7 +2126,8 @@ def _execute_local_stage(slug: str, root_id: str, stage_id: str, round_no: int,
                           "updated_at=? WHERE board_slug=? AND root_task_id=? AND current_task_id=?",
                           (err[:1000], ended, slug, root_id, nid))
         if ok:
-            flow_event(slug, root_id, stage_id, "stage_passed", summary)
+            # 由推进器统一写 stage_passed 并流转下一环节，避免重复事件
+            flow_tick()
         else:
             mark_blocked(slug, root_id, stage_id, err[:800])
     except subprocess.TimeoutExpired:
@@ -2375,12 +2376,10 @@ def advance_stage(slug: str, card: sqlite3.Row, native_status_row: sqlite3.Row) 
     prev_id = card["current_task_id"]
     nid = create_stage_task(slug, dict(card), next_id, card["round"], parents=[prev_id])
     with wb_connect() as c:
-        c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',current_task_id=?,"
-                  "current_agent=?,blocked_reason='',updated_at=? WHERE board_slug=? AND root_task_id=?",
-                  (next_id, nid, agent.get("id") or "default", int(time.time()),
-                   slug, card["root_task_id"]))
-    flow_event(slug, card["root_task_id"], next_id, "stage_dispatched",
-               f"由 {agent.get('display_name') or agent.get('id')} 接手")
+        # create_stage_task 已写入 stage/queued/current_task_id；直连执行器可能已抢先改为 running
+        c.execute("UPDATE flow_cards SET blocked_reason='',updated_at=? "
+                  "WHERE board_slug=? AND root_task_id=? AND stage_status='queued'",
+                  (int(time.time()), slug, card["root_task_id"]))
     if time.time() - LAST_DISPATCH.get(slug, 0) > 6:
         maybe_dispatch(slug, 2, "flow-next")
 
@@ -2391,7 +2390,7 @@ def flow_tick() -> None:
     try:
         with wb_connect() as c:
             cards = [dict(r) for r in c.execute(
-                "SELECT * FROM flow_cards WHERE stage_status IN ('queued','running','waiting_input')"
+                "SELECT * FROM flow_cards WHERE stage_status IN ('queued','running','waiting_input','done')"
                 " AND stage IN ('plan','impl','review','verify')")]
         for card in cards:
             slug, root_id, nid = card["board_slug"], card["root_task_id"], card["current_task_id"]
@@ -2407,10 +2406,17 @@ def flow_tick() -> None:
                     if st in ("queued", "running", "waiting_input"):
                         continue
                     if st == "done":
-                        advance_stage(slug, card, {"status": "done", "result": ""})
+                        with wb_connect() as c:
+                            ar = c.execute(
+                                "SELECT summary FROM flow_attempts WHERE board_slug=? AND native_task_id=?",
+                                (slug, nid)).fetchone()
+                        summary = (ar["summary"] if ar and ar["summary"] else "成员交付已写入项目文件夹")
+                        advance_stage(slug, card, {"status": "done", "result": summary})
                         continue
                     if st == "blocked":
                         continue
+                    continue
+                if card["stage_status"] == "done":
                     continue
                 with kanban_connect(slug) as c:
                     nr = c.execute("SELECT status,result FROM tasks WHERE id=?", (nid,)).fetchone()

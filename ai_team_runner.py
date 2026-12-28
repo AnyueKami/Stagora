@@ -136,7 +136,10 @@ def looks_failed(role: str, text: str) -> tuple[bool, str]:
         # SKILL.md 记录的 Windows 沙箱故障：正文全是「待确认」
         if s.count("待确认") >= 5 and s.count("待确认") > len(s) / 120:
             return True, "docs 成员输出大量「待确认」，疑似 Windows 沙箱故障（需要 danger-full-access 并做零写入自证）"
-    low = s.lower()
+    # 排除「未收到额度耗尽信号」这类否定描述，避免把正常的阻塞说明误报成额度故障
+    negatives = ("未收到", "未出现", "不涉及", "非额度", "不是额度", "没有额度", "无额度")
+    low = "\n".join(ln for ln in s.splitlines()
+                    if not any(neg in ln for neg in negatives)).lower()
     for marker in ("no usable credentials", "autherror", "codex cli unavailable",
                    "reasonix desktop cli unavailable", "hy4 flash free unavailable"):
         if marker in low:
@@ -145,6 +148,11 @@ def looks_failed(role: str, text: str) -> tuple[bool, str]:
                    "429", "insufficient credit", "额度", "积分不足", "余额不足"):
         if marker in low:
             return True, "成员模型额度/限流不可用（需人工在工作台切换模型）: " + marker
+    # 成员把「无法确认模型」写成阻塞声明而非交付物时，不能误判为阶段通过
+    for marker in ("阶段状态：阻塞", "无法确认正在使用指定模型", "暂停方案编写",
+                   "暂停实施开发", "暂停评审", "暂停验收", "不自动切换其他模型"):
+        if marker in s:
+            return True, "成员声明阻塞、未实际交付（需人工确认或调整模型）: " + marker
     return False, ""
 
 
