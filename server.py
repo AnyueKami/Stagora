@@ -147,7 +147,16 @@ DISPATCH_HISTORY: list[dict[str, Any]] = []
 FLOW_LOCK = threading.Lock()
 LAST_DISPATCH: dict[str, float] = {}
 # ai-team 直连执行器：Hermes 不再跑协调者模型，阶段任务由 Stagora 直接调度成员 CLI
-EXEC_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stagora-stage")
+# 并发策略：只有「② 实施开发」限制并发（默认 2，避免同一项目多个实施 Agent 同时改代码冲突）；
+# ①策划 / ③评审 / ④验收 不设低上限，避免被排队拖住。
+IMPL_CONCURRENCY = max(1, int(os.environ.get("STAGORA_IMPL_PARALLEL", "2") or 2))
+STAGE_CONCURRENCY = max(1, int(os.environ.get("STAGORA_STAGE_PARALLEL", "8") or 8))
+EXEC_POOL = ThreadPoolExecutor(max_workers=STAGE_CONCURRENCY, thread_name_prefix="stagora-stage")
+IMPL_POOL = ThreadPoolExecutor(max_workers=IMPL_CONCURRENCY, thread_name_prefix="stagora-impl")
+
+
+def stage_executor(stage_id: str) -> ThreadPoolExecutor:
+    return IMPL_POOL if stage_id == "impl" else EXEC_POOL
 DIRECT_EXEC_PREFIX = "local:"
 AGENTS_LOCK = threading.Lock()
 _AGENT_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
@@ -695,6 +704,10 @@ DEFAULT_FLOW_POLICY: dict[str, Any] = {
     # ③ 评审 / ④ 验收报告明确给出「不通过 / needs_changes / FAIL」时，自动退回上游重做
     "auto_return_on_reject": True,
     "auto_return_stage": "impl",    # 退回目标阶段；须早于触发判定的阶段
+    # 评审口径：blocking_only=仅当报告列出「阻塞项（P0/P1 且实施可修）」>0 才退回，
+    # 阻塞项=0 即使结论是 needs_changes 也判为「附条件通过」；strict=任何不通过都退回
+    "review_mode": "blocking_only",
+    "max_auto_returns": 2,          # 单卡自动退回次数上限（0=不限），超出转人工，避免来回空转
     "updated_at": 0,
 }
 
@@ -723,6 +736,12 @@ def save_flow_policy(p: dict[str, Any]) -> dict[str, Any]:
     if target not in STAGE_IDS or STAGE_IDS.index(target) >= STAGE_IDS.index("verify"):
         raise ValueError("auto_return_stage 必须是 ③ 验收判定之前的阶段: " + target)
     cur["auto_return_stage"] = target
+    if cur.get("review_mode") not in ("blocking_only", "strict"):
+        raise ValueError("review_mode 仅支持 blocking_only（仅阻塞项退回）或 strict（严格）")
+    try:
+        cur["max_auto_returns"] = max(0, min(20, int(cur.get("max_auto_returns", 2))))
+    except Exception:
+        raise ValueError("max_auto_returns 必须是整数")
     cur["updated_at"] = int(time.time())
     FLOW_POLICY_JSON.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     return cur
@@ -2106,10 +2125,49 @@ REJECT_RE = re.compile(
     r"不通过|未通过|不予(?:验收)?放行|不放行|退回(?:实施|策划|重做|修复|阶段)", re.I)
 PASS_RE = re.compile(r"\b(?:PASS|approved|lgtm)\b|(?:^|[^不未])通过(?!\s*条件)", re.I)
 VERDICT_REPORT_RE = re.compile(r"^[\w.\-]+\.(?:md|txt|markdown)$", re.I)
+# 评审/验收报告结论下方的三行汇总（工作台读取，决定是否阻塞自动退回）
+SUMMARY_ITEM_RE = re.compile(r"^[\-\*•]?\s*(?P<key>[^:：\n]{2,36}?)\s*[:：]\s*(?P<n>\d+)\s*(?:条|项|个)?\s*$")
+BLOCKING_KEY_RE = re.compile(r"阻塞|blocking", re.I)
+HUMAN_KEY_RE = re.compile(r"人工|待确认|确认项|human", re.I)
+SUGGEST_KEY_RE = re.compile(r"非阻塞|不阻塞|建议|范围外|后续|suggest|out[_ ]of[_ ]scope", re.I)
+
+
+def parse_report_summary(text: str) -> dict[str, Any]:
+    """解析评审报告结论下的三行汇总：阻塞项 / 待人工确认 / 建议·范围外。
+
+    未写汇总行时返回 found=False，调用方按旧行为（任何不通过都算阻塞）处理。
+    """
+    out: dict[str, Any] = {"summary_found": False, "blocking": None,
+                           "human": None, "suggest": None}
+    for raw in (text or "").splitlines():
+        line = raw.strip().replace("**", "").replace("`", "")
+        if not line or len(line) > 120:
+            continue
+        key, n = "", None
+        m = SUMMARY_ITEM_RE.match(line)
+        if m:
+            key, n = m.group("key").strip(), int(m.group("n"))
+        else:
+            # 兼容表格写法：| 阻塞项 | 1 |
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if len(cells) == 2 and re.fullmatch(r"\d+\s*(?:条|项|个)?", cells[1]):
+                key, n = cells[0], int(re.match(r"\d+", cells[1]).group(0))
+        if n is None:
+            continue
+        if SUGGEST_KEY_RE.search(key):
+            out["suggest"] = n if out["suggest"] is None else max(out["suggest"], n)
+        elif BLOCKING_KEY_RE.search(key):
+            out["blocking"] = n if out["blocking"] is None else max(out["blocking"], n)
+        elif HUMAN_KEY_RE.search(key):
+            out["human"] = n if out["human"] is None else max(out["human"], n)
+        else:
+            continue
+        out["summary_found"] = True
+    return out
 
 
 def verdict_from_report(text: str) -> dict[str, Any]:
-    """从报告正文中提取本轮明确结论（reject / pass / unknown）与判定依据行。"""
+    """从报告正文中提取本轮明确结论（reject / pass / unknown）、判定依据行与三行汇总。"""
     reject_lines: list[str] = []
     pass_lines: list[str] = []
     for raw in (text or "").splitlines()[:4000]:
@@ -2126,11 +2184,14 @@ def verdict_from_report(text: str) -> dict[str, Any]:
             reject_lines.append(norm[:220])
         elif PASS_RE.search(norm):
             pass_lines.append(norm[:220])
+    summary = parse_report_summary(text)
     if reject_lines:
-        return {"verdict": "reject", "evidence": reject_lines[:3], "pass_lines": pass_lines[:2]}
+        return {"verdict": "reject", "evidence": reject_lines[:3], "pass_lines": pass_lines[:2],
+                **summary}
     if pass_lines:
-        return {"verdict": "pass", "evidence": pass_lines[:3], "pass_lines": pass_lines[:2]}
-    return {"verdict": "unknown", "evidence": [], "pass_lines": []}
+        return {"verdict": "pass", "evidence": pass_lines[:3], "pass_lines": pass_lines[:2],
+                **summary}
+    return {"verdict": "unknown", "evidence": [], "pass_lines": [], **summary}
 
 
 def stage_report_verdict(stage_id: str, atts: list[dict[str, Any]],
@@ -2164,22 +2225,43 @@ def auto_return_on_verdict(slug: str, card: dict[str, Any], stage_id: str,
     stage_name = STAGE_BY_ID[stage_id]["name"]
     policy = load_flow_policy()
     if not policy.get("auto_return_on_reject", True):
+        verdict["guard_reason"] = "流程策略已关闭自动退回"
         flow_event(slug, root_id, stage_id, "verdict_rejected",
                    "报告结论不通过；流程策略已关闭自动退回，等待人工处理")
         return False
     to_stage = str(policy.get("auto_return_stage") or "impl").strip()
     if to_stage not in STAGE_IDS or STAGE_IDS.index(to_stage) >= STAGE_IDS.index(stage_id):
+        verdict["guard_reason"] = f"自动退回目标 {to_stage} 不合法（须早于 {stage_id}）"
         flow_event(slug, root_id, stage_id, "verdict_rejected",
                    f"自动退回目标 {to_stage} 不合法（须早于 {stage_id}），等待人工处理")
         return False
+    # 自动退回上限与「无进展」止损：避免同一张卡在 ②↔③ 之间来回空转
+    limit = int(policy.get("max_auto_returns", 2) or 0)
     with wb_connect() as c:
-        last = c.execute("SELECT created_at FROM flow_events WHERE board_slug=? AND root_task_id=? "
-                         "AND kind='auto_returned' ORDER BY id DESC LIMIT 1",
-                         (slug, root_id)).fetchone()
+        rows = c.execute("SELECT created_at, detail FROM flow_events WHERE board_slug=? "
+                         "AND root_task_id=? AND kind='auto_returned' ORDER BY id DESC LIMIT 50",
+                         (slug, root_id)).fetchall()
+    last = rows[0] if rows else None
     if last and int(verdict.get("mtime") or 0) <= int(last["created_at"]):
+        verdict["guard_reason"] = "报告结论仍不通过且未更新，已避免重复自动退回"
         flow_event(slug, root_id, stage_id, "verdict_rejected",
                    "报告结论仍不通过且未更新，已避免重复自动退回，等待人工处理")
         return False
+    if limit > 0 and len(rows) >= limit:
+        verdict["guard_reason"] = f"自动退回已达上限（{limit} 次），转人工处理"
+        flow_event(slug, root_id, stage_id, "verdict_rejected",
+                   f"报告结论不通过，但本卡自动退回已达上限（{limit} 次），转人工处理")
+        return False
+    cur_block = verdict.get("blocking")
+    if rows and isinstance(cur_block, int) and cur_block > 0:
+        prev = re.search(r"阻塞项=(\d+)", rows[0]["detail"] or "")
+        if prev and cur_block >= int(prev.group(1)):
+            verdict["guard_reason"] = (f"本轮阻塞项（{cur_block}）未少于上轮（{prev.group(1)}），"
+                                       "疑似无进展或范围扩张，转人工处理")
+            flow_event(slug, root_id, stage_id, "verdict_rejected",
+                       f"报告结论不通过：本轮阻塞项 {cur_block} 条，未少于上轮 {prev.group(1)} 条，"
+                       "疑似无进展或范围扩张，转人工处理")
+            return False
     new_round = int(card["round"]) + 1
     try:
         round_guard(card, new_round)
@@ -2214,10 +2296,11 @@ def auto_return_on_verdict(slug: str, card: dict[str, Any], stage_id: str,
                   "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
                   "paused=0,pause_reason='',updated_at=? WHERE board_slug=? AND root_task_id=?",
                   (to_stage, new_round, nid, agent.get("id") or "default", now, slug, root_id))
+    block_txt = f"阻塞项={cur_block}" if isinstance(cur_block, int) else "阻塞项=未标注"
     flow_event(slug, root_id, stage_id, "stage_rejected",
-               f"结论不通过（{verdict.get('report')}）: {evidence[:300]}")
+               f"结论不通过（{verdict.get('report')}，{block_txt}）: {evidence[:280]}")
     flow_event(slug, root_id, to_stage, "auto_returned",
-               f"按「{stage_name}」报告结论自动退回（第 {new_round} 轮）: {evidence[:300]}")
+               f"按「{stage_name}」报告结论自动退回（第 {new_round} 轮，{block_txt}）: {evidence[:260]}")
     maybe_dispatch(slug, 2, "flow-verdict-return")
     return True
 
@@ -2275,14 +2358,25 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
 """ + ("\n".join(f"- [{u['stage']}] {u['filename']} -> {u['path']}" for u in up)
         if up else "（无上游产物，本阶段为首环节）")
     if stage_id in ("review", "verify"):
-        brief += ("\n\n## 结论行（工作台会读取并据此自动退回）\n"
+        brief += ("\n\n## 结论行（工作台会读取并据此自动退回；仅阻塞项会触发退回）\n"
                   "报告开头或结尾必须写一行明确结论，且只写一种：\n"
                   "- 通过：`## 结论：PASS` 或 `| **验收结论** | **通过（PASS）** |`\n"
                   "- 不通过：`## 结论：needs_changes` 或 "
                   "`| **验收结论** | **不通过（FAIL），退回实施阶段修复** |`\n"
                   "工作台只读取含「结论 / 综合验收 / 验收判定 / 最终处理建议」等标识的短行；"
-                  "正文的问题清单、测试用例、「余额不足」等描述不会被当成结论。"
-                  "结论不通过时会按流程策略自动退回上游环节，请在报告里写明必须修复的条目。")
+                  "正文的问题清单、测试用例、「余额不足」等描述不会被当成结论。\n"
+                  "\n## 评审/验收口径（按此分级，避免无谓返工）\n"
+                  "- **只判本卡目标范围内**的功能与验收项；不要把 `plan.md` 全文所有 AC/TC 都要求本轮闭环，"
+                  "范围外问题归入「建议/范围外」，不阻塞放行。\n"
+                  "- 问题分级：只有 **P0/P1 且「实施侧本轮能自行修改」** 的才算**阻塞项**；"
+                  "需求范围确认、策划拍板、人工实机验证、货币优先级、线上配置等待人工决定的事项归"
+                  "「待人工确认」，**不得计为阻塞项**；P2/文档/优化/纯建议归「建议/范围外」。\n"
+                  "- 结论行下方**必须固定写三行汇总**（工作台按数字判断是否退回，未写时退化为任何不通过都退回）：\n"
+                  "  - 阻塞项（P0/P1 且实施可修）: <数字>\n"
+                  "  - 待人工确认: <数字>\n"
+                  "  - 建议/范围外: <数字>\n"
+                  "- 若结论为 `needs_changes` 但**阻塞项为 0**，工作台判为「附条件通过」继续推进，"
+                  "待人工确认项随报告交人工验收；仅当阻塞项 > 0 才会自动退回上游。")
     if extra:
         brief += "\n\n## 退回意见 / 特别说明\n" + extra
     brief_file.write_text(brief, encoding="utf-8")
@@ -2421,8 +2515,8 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
                        slug, root_id))
         flow_event(slug, root_id, stage_id, "stage_dispatched",
                    f"直连派发 {runtime.get('tool') or agent.get('display_name')} · {model}")
-        EXEC_POOL.submit(_execute_local_stage, slug, root_id, stage_id, round_no,
-                         nid, cmd, out_file, model, anchor, int(cfg.get("timeout") or 1800))
+        stage_executor(stage_id).submit(_execute_local_stage, slug, root_id, stage_id, round_no,
+                                        nid, cmd, out_file, model, anchor, int(cfg.get("timeout") or 1800))
         return nid
     # 高级回退通道：关闭 ai-team 绑定时才创建 Hermes 原生任务（需要 Hermes Profile 模型）
     role_text = agent.get("role") or stage["role"]
@@ -2515,7 +2609,9 @@ def start_flow(slug: str, root_id: str, auto_dispatch: bool = True) -> dict[str,
     now = int(time.time())
     with wb_connect() as c:
         c.execute(
-            "UPDATE flow_cards SET stage='plan',stage_status='queued',round=1,current_task_id=?,"
+            "UPDATE flow_cards SET stage='plan',"
+            "stage_status=CASE WHEN stage_status='running' THEN 'running' ELSE 'queued' END,"
+            "round=1,current_task_id=?,"
             "current_agent=?,native_root_id=COALESCE(native_root_id,?),blocked_reason='',"
             "started_at=?,updated_at=? WHERE board_slug=? AND root_task_id=?",
             (nid, agent.get("id") or "default", nid, now, now, slug, root_id),
@@ -2570,22 +2666,39 @@ def advance_stage(slug: str, card: sqlite3.Row, native_status_row: sqlite3.Row) 
                        (slug, card["current_task_id"])).fetchone()
     verdict = stage_report_verdict(stage_id, atts, int(ar["created_at"]) if ar else 0)
     if verdict["verdict"] == "reject":
-        evidence = "；".join(verdict.get("evidence") or [])[:600]
-        with wb_connect() as c:
-            c.execute("UPDATE flow_attempts SET decision='rejected',summary=?,ended_at=? "
-                      "WHERE board_slug=? AND native_task_id=?",
-                      (f"报告结论不通过: {evidence}"[:1000], int(time.time()),
-                       slug, card["current_task_id"]))
-        if not auto_return_on_verdict(slug, dict(card), stage_id, verdict):
-            msg = (f"「{STAGE_BY_ID[stage_id]['name']}」报告结论不通过"
-                   f"（{verdict.get('report') or '本阶段交付物'}），未自动退回，等待人工处理")
+        policy = load_flow_policy()
+        mode = str(policy.get("review_mode") or "blocking_only")
+        blocking = verdict.get("blocking")
+        conditional = (mode == "blocking_only" and verdict.get("summary_found")
+                       and isinstance(blocking, int) and blocking == 0)
+        if conditional:
+            # 「仅阻塞项退回」：结论不是 PASS，但没有任何 P0/P1 可修阻塞项 → 附条件通过，继续推进
+            human_n = verdict.get("human")
+            sug_n = verdict.get("suggest")
+            note = (f"附条件通过（阻塞项=0，待人工确认={human_n if human_n is not None else '-'}，"
+                    f"建议/范围外={sug_n if sug_n is not None else '-'}）；"
+                    "待人工确认项已在报告中列明，随人工验收处理")
+            flow_event(slug, card["root_task_id"], stage_id, "verdict_conditional_pass", note)
+            summary = (summary + "｜" + note).strip("｜")
+        else:
+            evidence = "；".join(verdict.get("evidence") or [])[:600]
             with wb_connect() as c:
-                c.execute("UPDATE flow_cards SET stage_status='waiting_input',blocked_reason=?,"
-                          "waiting_question=?,updated_at=? WHERE board_slug=? AND root_task_id=? "
-                          "AND current_task_id=? AND stage_status='done'",
-                          (msg[:1000], (msg + "\n请查看交付物结论后点「↩ 退回重做」。")[:1500],
-                           int(time.time()), slug, card["root_task_id"], card["current_task_id"]))
-        return
+                c.execute("UPDATE flow_attempts SET decision='rejected',summary=?,ended_at=? "
+                          "WHERE board_slug=? AND native_task_id=?",
+                          (f"报告结论不通过: {evidence}"[:1000], int(time.time()),
+                           slug, card["current_task_id"]))
+            if not auto_return_on_verdict(slug, dict(card), stage_id, verdict):
+                why = str(verdict.get("guard_reason") or "")[:120]
+                msg = (f"「{STAGE_BY_ID[stage_id]['name']}」报告结论不通过"
+                       f"（{verdict.get('report') or '本阶段交付物'}）"
+                       + (f"：{why}" if why else "") + "，未自动退回，等待人工处理")
+                with wb_connect() as c:
+                    c.execute("UPDATE flow_cards SET stage_status='waiting_input',blocked_reason=?,"
+                              "waiting_question=?,updated_at=? WHERE board_slug=? AND root_task_id=? "
+                              "AND current_task_id=? AND stage_status='done'",
+                              (msg[:1000], (msg + "\n请查看交付物结论后点「↩ 退回重做」。")[:1500],
+                               int(time.time()), slug, card["root_task_id"], card["current_task_id"]))
+            return
     with wb_connect() as c:
         c.execute("UPDATE flow_attempts SET decision='pass',summary=?,ended_at=? "
                   "WHERE board_slug=? AND native_task_id=?",
@@ -3269,7 +3382,9 @@ class Handler(BaseHTTPRequestHandler):
                 nid = create_stage_task(slug, dict(card), stage_id, new_round, extra="人工回复：" + ans)
                 agent = resolve_stage_agent(stage_id, slug)
                 with wb_connect() as c:
-                    c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',round=?,"
+                    c.execute("UPDATE flow_cards SET stage=?,"
+                              "stage_status=CASE WHEN stage_status='running' THEN 'running' ELSE 'queued' END,"
+                              "round=?,"
                               "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
                               "paused=0,pause_reason='',updated_at=? WHERE board_slug=? AND root_task_id=?",
                               (stage_id, new_round, nid, agent.get("id") or "default",
@@ -3309,7 +3424,9 @@ class Handler(BaseHTTPRequestHandler):
                                        extra=extra, model_override=model)
                 agent = resolve_stage_agent(stage_id, slug)
                 with wb_connect() as c:
-                    c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',round=?,"
+                    c.execute("UPDATE flow_cards SET stage=?,"
+                              "stage_status=CASE WHEN stage_status='running' THEN 'running' ELSE 'queued' END,"
+                              "round=?,"
                               "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
                               "paused=0,pause_reason='',updated_at=? WHERE board_slug=? AND root_task_id=?",
                               (stage_id, new_round, nid, agent.get("id") or "default",

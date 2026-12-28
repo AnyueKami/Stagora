@@ -39,7 +39,7 @@
     paused: "已暂停", resumed: "已恢复", question: "人工提问", answered: "人工回复",
     auto_completed: "自动完成", model_switched: "切换成员模型",
     stage_rejected: "结论不通过", auto_returned: "按结论自动退回",
-    verdict_rejected: "等待人工处理",
+    verdict_rejected: "等待人工处理", verdict_conditional_pass: "附条件通过",
   };
 
   const state = {
@@ -592,6 +592,15 @@
           <div class="form-row"><label class="radio-row"><input id="fp-pause-blocked" type="checkbox"${p.pause_on_blocked ? " checked" : ""} /> 阶段阻塞时自动转为「等待人工回复」并提问</label></div>
           <div class="form-row"><label class="radio-row"><input id="fp-auto-return" type="checkbox"${p.auto_return_on_reject !== false ? " checked" : ""} /> ③/④ 报告结论不通过时自动退回上游重做</label>
             <div class="field-note">只读取报告里的结论标识行（结论 / 综合验收 / 验收判定 / 最终处理建议），不受正文「余额不足」「FAIL 用例」等描述影响；超轮次上限或报告未更新时交还人工。</div></div>
+          <div class="form-row"><label for="fp-review-mode">评审退回口径</label>
+            <select id="fp-review-mode" class="select">
+              <option value="blocking_only"${p.review_mode !== "strict" ? " selected" : ""}>仅阻塞项退回（默认）：报告列出 P0/P1 可修阻塞项才退回，阻塞项=0 判附条件通过</option>
+              <option value="strict"${p.review_mode === "strict" ? " selected" : ""}>严格：报告结论不通过就退回</option>
+            </select>
+            <div class="field-note">阻塞/待人工确认/建议 三类由报告结论下方三行汇总给出；待人工确认（范围、实机验证等）不再拖住流程，随报告交人工验收。</div></div>
+          <div class="form-row"><label for="fp-max-returns">单卡自动退回次数上限（0=不限）</label>
+            <input id="fp-max-returns" class="input" type="number" min="0" max="20" value="${esc(p.max_auto_returns ?? 2)}" />
+            <div class="field-note">达到上限、或本轮阻塞项没有比上轮减少（疑似无进展/范围扩张）时，自动转人工处理，避免在 ②↔③ 之间空转。</div></div>
           <div class="form-row"><label for="fp-return-stage">自动退回目标环节</label>
             <select id="fp-return-stage" class="select">
               <option value="plan"${p.auto_return_stage === "plan" ? " selected" : ""}>① 策划方案</option>
@@ -627,6 +636,8 @@
           pause_on_blocked: $("#fp-pause-blocked").checked,
           auto_return_on_reject: $("#fp-auto-return").checked,
           auto_return_stage: $("#fp-return-stage").value,
+          review_mode: $("#fp-review-mode").value,
+          max_auto_returns: Number($("#fp-max-returns").value),
         })});
         toast("流程策略已保存，所有项目生效");
         await loadFlowSettings();

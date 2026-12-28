@@ -474,7 +474,8 @@ def main() -> int:
           fresh["verdict"] == "reject" and stale["verdict"] == "unknown",
           f"fresh={fresh['verdict']} stale={stale['verdict']}")
     src_server = (ROOT / "server.py").read_text(encoding="utf-8")
-    check("任务单写明结论行格式", "## 结论行（工作台会读取并据此自动退回）" in src_server
+    check("任务单写明结论行格式", "## 结论行（工作台会读取并据此自动退回" in src_server
+          and "仅阻塞项会触发退回" in src_server
           and "auto_return_on_verdict" in src_server)
     cfg_orig = server.FLOW_POLICY_JSON
     cfg_tmp2 = server.TMP_DIR / "smoke-policy.json"
@@ -613,6 +614,111 @@ def main() -> int:
         else:
             with server.wb_connect() as c:
                 c.execute("UPDATE project_agents SET team_stage_agents='{}' WHERE board_slug=?", (board,))
+
+    # 9f. 评审分级：仅阻塞项退回 / 附条件通过 / 自动退回上限与无进展止损
+    cond_doc = ("# 代码评审报告\n## 结论：needs_changes\n"
+                "- 阻塞项（P0/P1 且实施可修）: 0\n- 待人工确认: 2\n- 建议/范围外: 4\n")
+    block_doc = ("# 代码评审报告\n## 结论：needs_changes\n"
+                 "- 阻塞项（P0/P1 且实施可修）: 2\n- 待人工确认: 1\n- 建议/范围外: 0\n")
+    vc = server.verdict_from_report(cond_doc)
+    vbk = server.verdict_from_report(block_doc)
+    check("报告三行汇总解析：阻塞/待人工/建议",
+          vc["verdict"] == "reject" and vc["summary_found"] and vc["blocking"] == 0
+          and vc["human"] == 2 and vc["suggest"] == 4
+          and vbk["blocking"] == 2 and vbk["human"] == 1,
+          f"cond={vc.get('blocking')}/{vc.get('human')}/{vc.get('suggest')} block={vbk.get('blocking')}")
+    check("任务单写明评审分级口径与三行汇总",
+          "评审/验收口径（按此分级，避免无谓返工）" in src_server
+          and "阻塞项（P0/P1 且实施可修）: <数字>" in src_server)
+    cfg_orig2 = server.FLOW_POLICY_JSON
+    cfg_tmp3 = server.TMP_DIR / "smoke-policy-mode.json"
+    try:
+        server.FLOW_POLICY_JSON = cfg_tmp3
+        pm = server.save_flow_policy({"review_mode": "blocking_only", "max_auto_returns": 2})
+        badm = False
+        try:
+            server.save_flow_policy({"review_mode": "whatever"})
+        except ValueError:
+            badm = True
+        check("评审口径与自动退回上限策略校验",
+              pm["review_mode"] == "blocking_only" and pm["max_auto_returns"] == 2 and badm)
+    finally:
+        server.FLOW_POLICY_JSON = cfg_orig2
+        cfg_tmp3.unlink(missing_ok=True)
+
+    orig_create2, orig_dispatch2, orig_policy2 = (server.create_stage_task, server.maybe_dispatch,
+                                                  server.load_flow_policy)
+    cid = ""
+    try:
+        code, d = req(f"/api/boards/{board}/issues",
+                      {"title": "SMOKE 附条件通过", "module": "未分类", "auto_start": False})
+        cid = d.get("task_id") if code == 201 else ""
+        with server.wb_connect() as c:
+            c.execute("UPDATE flow_cards SET stage='review',stage_status='done',round=1,paused=1,"
+                      "current_task_id=? WHERE board_slug=? AND root_task_id=?",
+                      ("local:smokecond", board, cid))
+            c.execute("INSERT INTO flow_attempts(board_slug,root_task_id,stage,round,native_task_id,"
+                      "agent,decision,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                      (board, cid, "review", 1, "local:smokecond", "smoke", "", int(time.time())))
+            cardc = dict(c.execute("SELECT * FROM flow_cards WHERE board_slug=? AND root_task_id=?",
+                                   (board, cid)).fetchone())
+        server.create_stage_task = lambda *a, **k: "local:smokecond-next"
+        server.maybe_dispatch = lambda *a, **k: None
+        server.load_flow_policy = lambda: {**orig_policy2(), "review_mode": "blocking_only",
+                                           "max_auto_returns": 2}
+        orig_sa2, orig_srv2 = server.stage_artifacts, server.stage_report_verdict
+        server.stage_artifacts = lambda *a, **k: [{"filename": "review.md", "path": "review.md"}]
+        server.stage_report_verdict = lambda *a, **k: {
+            "verdict": "reject", "evidence": ["结论：needs_changes"], "report": "review.md",
+            "mtime": int(time.time()), "summary_found": True, "blocking": 0, "human": 2, "suggest": 4}
+        try:
+            server.advance_stage(board, cardc, {"status": "done", "result": "stub"})
+            with server.wb_connect() as c:
+                kinds = [r["kind"] for r in c.execute(
+                    "SELECT kind FROM flow_events WHERE board_slug=? AND root_task_id=?",
+                    (board, cid))]
+                dec = c.execute("SELECT decision FROM flow_attempts WHERE native_task_id=?",
+                                ("local:smokecond",)).fetchone()["decision"]
+            check("阻塞项=0 时结论 needs_changes 判附条件通过而非退回",
+                  "verdict_conditional_pass" in kinds and "stage_passed" in kinds
+                  and "auto_returned" not in kinds and dec == "pass",
+                  f"kinds={kinds} dec={dec}")
+        finally:
+            server.stage_artifacts, server.stage_report_verdict = orig_sa2, orig_srv2
+
+        with server.wb_connect() as c:
+            for i in range(2):
+                c.execute("INSERT INTO flow_events(board_slug,root_task_id,stage,kind,detail,created_at)"
+                          " VALUES(?,?,?,?,?,?)",
+                          (board, cid, "review", "auto_returned",
+                           f"按「③ 代码评审」报告结论自动退回（第 {i + 2} 轮，阻塞项=1）: needs_changes",
+                           int(time.time()) - 200 + i))
+        vblock = {"verdict": "reject", "evidence": ["结论：needs_changes"], "report": "review.md",
+                  "mtime": int(time.time()), "summary_found": True, "blocking": 1,
+                  "human": 0, "suggest": 0}
+        g1 = server.auto_return_on_verdict(board, cardc, "review", vblock)
+        check("自动退回达上限后转人工（不再空转）",
+              g1 is False and "上限" in str(vblock.get("guard_reason") or ""),
+              f"guard={vblock.get('guard_reason')}")
+        server.load_flow_policy = lambda: {**orig_policy2(), "review_mode": "blocking_only",
+                                           "max_auto_returns": 0}
+        vblock2 = dict(vblock, blocking=2)
+        vblock2.pop("guard_reason", None)
+        g2 = server.auto_return_on_verdict(board, cardc, "review", vblock2)
+        check("本轮阻塞项未少于上轮时判无进展并转人工",
+              g2 is False and "未少于上轮" in str(vblock2.get("guard_reason") or ""),
+              f"guard={vblock2.get('guard_reason')}")
+    except Exception as e:
+        check("阻塞项=0 时结论 needs_changes 判附条件通过而非退回", False, str(e)[:160])
+    finally:
+        server.create_stage_task, server.maybe_dispatch = orig_create2, orig_dispatch2
+        server.load_flow_policy = orig_policy2
+        if cid:
+            with server.wb_connect() as c:
+                for t in ("issue_meta", "local_comments"):
+                    c.execute(f"DELETE FROM {t} WHERE board_slug=? AND task_id=?", (board, cid))
+                for t in ("flow_events", "flow_cards", "flow_attempts"):
+                    c.execute(f"DELETE FROM {t} WHERE board_slug=? AND root_task_id=?", (board, cid))
 
     # 10. 启动/停止/备份脚本与落档文档齐全
     files = ["start.bat", "stop.bat", "backup.bat", "docs/阶段2B-上线前必测与落档报告.md"]
