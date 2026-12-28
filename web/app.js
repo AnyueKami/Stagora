@@ -360,7 +360,7 @@
 
   function agentSelectHtml(stageId, sel) {
     const agents = (state.agentData?.agents || []).filter((a) => a.enabled !== false);
-    return `<select class="col-agent-select" data-stage="${esc(stageId)}" title="工程级配置：所有项目此环节都由选中的成员执行，改这里立即生效">
+    return `<select class="col-agent-select" data-stage="${esc(stageId)}" title="仅对当前项目「${esc((state.boards.find((b) => b.slug === state.slug) || {}).name || state.slug)}」生效：改这里不影响其他项目的同环节">
       <option value="">未指定</option>
       ${agents.map((a) => `<option value="${esc(a.id)}" title="${esc(a.display_name || a.id)}${a.model ? " · 主用 " + esc(a.model) : ""}"${a.id === sel ? " selected" : ""}>${esc((a.display_name || a.id).split(" · ")[0])}</option>`).join("")}
     </select>`;
@@ -417,12 +417,13 @@
     $("#board").innerHTML = head + rows;
     $$(".col-agent-select").forEach((el) => el.addEventListener("change", async () => {
       try {
-        await api("/api/stage-agents", {
+        const r = await api("/api/stage-agents?board=" + encodeURIComponent(state.slug), {
           method: "PATCH",
           body: JSON.stringify({ stage_agents: { [el.dataset.stage]: el.value } }),
         });
-        state.agentData.stage_agents[el.dataset.stage] = el.value;
-        toast(`已更新「${stageName(el.dataset.stage)}」的执行成员（所有项目生效）`);
+        state.agentData.stage_agents = r.stage_agents || state.agentData.stage_agents;
+        state.agentData.stage_agents_scope = "project";
+        toast(`已更新本项目「${stageName(el.dataset.stage)}」的执行成员（其他项目不受影响）`);
         renderAgentPage();
       } catch (e) { toast(e.message, true); loadAgentConfig().catch(() => {}); }
     }));
@@ -1330,8 +1331,8 @@
 
     $("#agent-page").innerHTML = `
       <div class="callout"><div class="callout-text">
-        <b>只有一套工程级 Agent 体系</b>：Agent 池就是下面「⚡ 本机执行通道」里配好的四个成员，模型方案保存在 <code>data/ai-team.json</code>，四环节分配保存在 <code>${esc(d.registry_path)}</code>；<b>所有项目共用</b>。<br/>
-        看板列头的四个下拉、这里的「四环节成员分配」改的是同一份配置，选中的成员就是该环节真正执行的人；模型改「🎛 成员模型方案」。
+        <b>Agent 池工程级共用，四环节分配按项目独立</b>：可用成员与模型方案是工程级的（<code>data/ai-team.json</code>），但「哪个环节由谁执行」保存在本机数据库的<b>项目级配置</b>里；<code>${esc(d.registry_path)}</code> 只作为<b>新项目默认分配</b>。<br/>
+        看板列头的四个下拉、这里的「四环节成员分配」改的是<b>当前项目「${esc((state.boards.find((b) => b.slug === state.slug) || {}).name || state.slug)}」</b>这一份配置，选中的成员就是该环节真正执行的人；其他项目不受影响。
         ${d.scan?.refreshing ? `<div class="field-note" style="margin-top:6px">⏳ 本机 Agent / 技能清单正在后台刷新，不影响看板操作，完成时会有提示并自动更新。</div>` : ""}
         ${d.scan?.error ? `<div class="field-note" style="margin-top:6px;color:#b42318">⚠ 上次后台扫描异常：${esc(d.scan.error)}（可再点一次「扫描本机并同步 Profile」）</div>` : ""}
       </div></div>
@@ -1369,15 +1370,16 @@
       </div>
 
       <div class="agent-section">
-        <div class="agent-section-head"><h2>🎯 四环节成员分配（全局）</h2><span class="muted">每个环节从工程级 Agent 池里选 1 个成员</span></div>
-        <div class="field-note" style="margin-bottom:8px">选中的成员就是<b>该环节的实际执行者</b>：任务单与 runner 的 <code>--role</code> / <code>--model</code> 都会跟着换成这个成员及其模型方案；改完所有项目立即生效。${at.bound ? "" : " ⚠ 本机执行通道未绑定，当前回退为 Hermes Profile 派发。"}</div>
+        <div class="agent-section-head"><h2>🎯 四环节成员分配（本项目）</h2><span class="muted">每个环节从工程级 Agent 池里选 1 个成员</span></div>
+        <div class="field-note" style="margin-bottom:8px">选中的成员就是<b>该项目该环节的实际执行者</b>：任务单与 runner 的 <code>--role</code> / <code>--model</code> 都会跟着换成这个成员及其模型方案；改完<b>只对当前项目「${esc((state.boards.find((b) => b.slug === state.slug) || {}).name || state.slug)}」立即生效</b>。${d.stage_agents_scope === "inherited" ? " 当前项目尚未单独配置，下面显示的是继承来的工程默认。" : " 当前项目已有独立配置。"}${at.bound ? "" : " ⚠ 本机执行通道未绑定，当前回退为 Hermes Profile 派发。"}</div>
         <div class="agent-assign-grid">
           ${st.map((s) => `<div class="form-row"><label for="sa-${esc(s.id)}">${esc(s.name)}</label>
             <select id="sa-${esc(s.id)}" class="select" title="${esc(curLabel(sa[s.id] || ""))}">${stageOpts(sa[s.id] || "")}</select>
             <div class="field-note">${esc(s.hint)}</div></div>`).join("")}
         </div>
-        <div class="agent-section-actions"><button class="btn btn-primary" id="ag-save-stages" type="button">保存四环节分配</button>
-          <span class="muted" style="align-self:center">↳ 与看板顶部列头实时同步</span></div>
+        <div class="agent-section-actions"><button class="btn btn-primary" id="ag-save-stages" type="button">保存到本项目</button>
+          <button class="btn btn-mini" id="ag-reset-stages" type="button"${d.stage_agents_scope === "inherited" ? " disabled" : ""}>↩ 恢复工程默认</button>
+          <span class="muted" style="align-self:center">↳ 与看板顶部列头实时同步，仅本项目生效</span></div>
       </div>
 
       <details class="advanced-box" style="margin-bottom:14px">
@@ -1482,8 +1484,17 @@
       const payload = { stage_agents: {} };
       for (const s of st) payload.stage_agents[s.id] = $("#sa-" + s.id).value;
       try {
-        await api("/api/stage-agents", { method: "PATCH", body: JSON.stringify(payload) });
-        toast("四环节全局分配已保存，所有项目生效");
+        await api("/api/stage-agents?board=" + encodeURIComponent(state.slug),
+                  { method: "PATCH", body: JSON.stringify(payload) });
+        toast("四环节分配已保存到当前项目，其他项目不受影响");
+        await loadAgentConfig();
+      } catch (e) { toast(e.message, true); }
+    });
+    $("#ag-reset-stages").addEventListener("click", async () => {
+      try {
+        await api("/api/stage-agents?board=" + encodeURIComponent(state.slug),
+                  { method: "PATCH", body: JSON.stringify({ reset: true }) });
+        toast("本项目已恢复为工程默认分配");
         await loadAgentConfig();
       } catch (e) { toast(e.message, true); }
     });

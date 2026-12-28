@@ -576,6 +576,44 @@ def main() -> int:
                     c.execute(f"DELETE FROM {t} WHERE board_slug=? AND root_task_id=?", (board, vrid))
         shutil.rmtree(vdir, ignore_errors=True)
 
+    # 9e. 四环节分配按项目独立保存，改 A 项目不影响 B 项目与工程默认
+    saved_team = server.project_agents(board)["team_stage_agents"]
+    try:
+        b2 = boards[1] if len(boards) > 1 else ""
+        default_sa = dict(req("/api/agents")[1].get("stage_agents") or {})
+        before2 = server.stage_agents_for(b2) if b2 else {}
+        other = next((a for a in server.AI_TEAM_ROLES
+                      if a != server.stage_agents_for(board).get("verify")), "docs")
+        code, r = req("/api/stage-agents?board=" + board,
+                      {"stage_agents": {"verify": other}}, method="PATCH")
+        own = server.stage_agents_for(board)
+        rt = server.stage_runtime("verify", board)
+        ag = server.resolve_stage_agent("verify", board)
+        _, agd = req("/api/agents?board=" + board)
+        check("四环节分配按项目独立保存并真实生效",
+              code == 200 and r.get("scope") == "project"
+              and own.get("verify") == other and rt.get("role") == other
+              and ag.get("id") == other and agd.get("stage_agents_scope") == "project",
+              f"scope={r.get('scope')} role={rt.get('role')}")
+        after_default = dict(req("/api/agents")[1].get("stage_agents") or {})
+        check("改一个项目不影响其他项目与工程默认",
+              after_default == default_sa
+              and (not b2 or server.stage_agents_for(b2).get("verify") == before2.get("verify")),
+              f"default={after_default.get('verify')} other={server.stage_agents_for(b2).get('verify') if b2 else 'n/a'}")
+        code2, r2 = req("/api/stage-agents?board=" + board, {"reset": True}, method="PATCH")
+        check("恢复工程默认只作用于本项目",
+              code2 == 200 and r2.get("scope") == "inherited"
+              and server.stage_agents_for(board).get("verify") == default_sa.get("verify"),
+              f"verify={server.stage_agents_for(board).get('verify')}")
+    except Exception as e:
+        check("四环节分配按项目独立保存并真实生效", False, str(e)[:140])
+    finally:
+        if saved_team:
+            server.save_project_stage_agents(board, saved_team)
+        else:
+            with server.wb_connect() as c:
+                c.execute("UPDATE project_agents SET team_stage_agents='{}' WHERE board_slug=?", (board,))
+
     # 10. 启动/停止/备份脚本与落档文档齐全
     files = ["start.bat", "stop.bat", "backup.bat", "docs/阶段2B-上线前必测与落档报告.md"]
     check("启动/停止/备份与落档文件", all((ROOT / f).is_file() for f in files), ",".join(f for f in files if not (ROOT / f).is_file()))

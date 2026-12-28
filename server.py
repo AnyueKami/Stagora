@@ -294,6 +294,9 @@ def init_wb_db() -> None:
             c.execute("ALTER TABLE flow_attempts ADD COLUMN module TEXT NOT NULL DEFAULT '未分类'")
         if "error" not in acols:
             c.execute("ALTER TABLE flow_attempts ADD COLUMN error TEXT NOT NULL DEFAULT ''")
+        pacols = {r["name"] for r in c.execute("PRAGMA table_info(project_agents)")}
+        if "team_stage_agents" not in pacols:
+            c.execute("ALTER TABLE project_agents ADD COLUMN team_stage_agents TEXT NOT NULL DEFAULT '{}'")
 
 
 def flow_event(slug: str, root_id: str, stage: str, kind: str, detail: str = "") -> None:
@@ -860,12 +863,16 @@ def team_agent_entry(role: str, cfg: dict[str, Any] | None = None) -> dict[str, 
             "fallbacks": list(rm["fallbacks"]), "updated_at": int(time.time())}
 
 
-def bound_role_for_stage(stage_id: str) -> str:
-    """环节当前实际执行的成员：由工程级四环节分配决定，不再写死常量映射。"""
+def bound_role_for_stage(stage_id: str, board: str = "") -> str:
+    """环节当前实际执行的成员：先读项目级四环节分配，未配置才继承工程级默认。
+
+    Agent 池（有哪些成员、各自模型）是工程级共用的；但「哪个环节由谁执行」按项目独立，
+    改 A 项目的验收成员不会影响 B 项目。
+    """
     fallback = AI_TEAM_ROLE_BY_STAGE.get(stage_id, "")
     if not ai_team_bound():
         return fallback
-    aid = (load_registry().get("stage_agents") or {}).get(stage_id) or ""
+    aid = stage_agents_for(board).get(stage_id) or ""
     return aid if aid in AI_TEAM_ROLES else fallback
 
 
@@ -937,11 +944,11 @@ def sync_registry_to_team(data: dict[str, Any], profiles: list[dict[str, Any]]) 
     return changed
 
 
-def stage_runtime(stage_id: str) -> dict[str, Any]:
-    """ai-team 通道启用时，把阶段映射到工程级四环节分配所选的本机成员。"""
+def stage_runtime(stage_id: str, board: str = "") -> dict[str, Any]:
+    """ai-team 通道启用时，把阶段映射到该项目四环节分配所选的本机成员。"""
     if stage_id not in STAGE_IDS or not ai_team_bound():
         return {}
-    role = bound_role_for_stage(stage_id)
+    role = bound_role_for_stage(stage_id, board)
     return {"kind": "ai-team", "role": role, "tool": AI_TEAM_ROLE_LABELS[role],
             "deliverable_file": STAGE_BY_ID[stage_id]["filename"]}
 
@@ -1178,9 +1185,9 @@ def sync_profile_credentials(profile: str) -> dict[str, Any]:
     return {"synced": sorted(written), "status": credential_status(profile)}
 
 
-def resolve_stage_agent(stage_id: str) -> dict[str, Any]:
+def resolve_stage_agent(stage_id: str, board: str = "") -> dict[str, Any]:
     reg = load_registry()
-    aid = (reg.get("stage_agents") or {}).get(stage_id) or ""
+    aid = stage_agents_for(board).get(stage_id) or ""
     agents = [a for a in reg["agents"] if a.get("enabled", True)]
     found = next((a for a in agents if a.get("id") == aid), None)
     if not found:
@@ -1191,7 +1198,7 @@ def resolve_stage_agent(stage_id: str) -> dict[str, Any]:
         raise ValueError("工程级 Agent 池为空，请先在「Agent 与阶段」配置至少一个 Agent")
     out = dict(found)
     # 已有手工登记的 runtime 优先；否则按 ai-team 通道配置动态绑定本机成员
-    bound = stage_runtime(stage_id)
+    bound = stage_runtime(stage_id, board)
     if bound and not (out.get("runtime") or {}).get("kind"):
         out["runtime"] = bound
     return out
@@ -1259,16 +1266,60 @@ def project_agents(slug: str) -> dict[str, Any]:
     with wb_connect() as c:
         r = c.execute("SELECT * FROM project_agents WHERE board_slug=?", (slug,)).fetchone()
     if not r:
-        return {"board_slug": slug, "default_agent": "", "stage_agents": {}}
+        return {"board_slug": slug, "default_agent": "", "stage_agents": {},
+                "team_stage_agents": {}, "team_configured": False}
     try:
         stages = json.loads(r["stage_agents"] or "{}")
     except Exception:
         stages = {}
-    return {"board_slug": slug, "default_agent": r["default_agent"] or "", "stage_agents": stages}
+    try:
+        team = json.loads(r["team_stage_agents"] or "{}")
+    except Exception:
+        team = {}
+    if not isinstance(team, dict):
+        team = {}
+    return {"board_slug": slug, "default_agent": r["default_agent"] or "", "stage_agents": stages,
+            "team_stage_agents": team, "team_configured": bool(team)}
+
+
+def stage_agents_for(board: str = "") -> dict[str, str]:
+    """四环节生效的 Agent 分配：项目级优先，未单独配置的项目继承工程级默认。
+
+    工程级 data/agents.json 的 stage_agents 退为「新项目默认分配」，不再直接驱动具体项目。
+    """
+    reg = load_registry()
+    base = {k: str((reg.get("stage_agents") or {}).get(k) or "") for k in STAGE_IDS}
+    if not board:
+        return base
+    own = project_agents(board)["team_stage_agents"]
+    valid = {a.get("id") for a in reg["agents"]}
+    out = dict(base)
+    for k in STAGE_IDS:
+        v = str(own.get(k) or "").strip()
+        if v and v in valid:
+            out[k] = v
+    return out
+
+
+def save_project_stage_agents(slug: str, stages: dict[str, Any]) -> dict[str, str]:
+    """只写一个项目的四环节分配，不动工程级默认、不影响其他项目。"""
+    reg = load_registry()
+    valid = {a.get("id") for a in reg["agents"]}
+    clean = {k: str(stages.get(k) or "").strip() for k in STAGE_IDS}
+    for k, v in clean.items():
+        if v and v not in valid:
+            raise ValueError("未知 Agent: " + v)
+    with wb_connect() as c:
+        c.execute("INSERT INTO project_agents(board_slug,default_agent,stage_agents,"
+                  "team_stage_agents,updated_at) VALUES(?,?,?,?,?) "
+                  "ON CONFLICT(board_slug) DO UPDATE SET "
+                  "team_stage_agents=excluded.team_stage_agents,updated_at=excluded.updated_at",
+                  (slug, "", "{}", json.dumps(clean, ensure_ascii=False), int(time.time())))
+    return stage_agents_for(slug)
 
 
 def default_agent(slug: str) -> str:
-    return project_agents(slug)["default_agent"] or resolve_stage_agent("plan").get("hermes_profile") or "default"
+    return project_agents(slug)["default_agent"] or resolve_stage_agent("plan", slug).get("hermes_profile") or "default"
 
 
 def project_local_skills(slug: str) -> list[dict[str, str]]:
@@ -1568,9 +1619,9 @@ def flow_info(slug: str, root_id: str) -> dict[str, Any]:
     d["policy"] = load_flow_policy()
     # --- 成员模型方案：给「额度用完 → 人工切换模型」提供可操作信息 ---
     stage = d.get("stage") or ""
-    role = bound_role_for_stage(stage)
+    role = bound_role_for_stage(stage, slug)
     d["role"] = role
-    d["model_switchable"] = bool(role and stage_runtime(stage) and AI_TEAM_SWITCHABLE.get(role))
+    d["model_switchable"] = bool(role and stage_runtime(stage, slug) and AI_TEAM_SWITCHABLE.get(role))
     d["model_options"] = role_model_options(role) if role else []
     cur = next((a for a in reversed(attempts) if a["stage"] == stage), None)
     d["current_model"] = (cur or {}).get("model") or (d["model_options"][0] if d["model_options"] else "")
@@ -2156,7 +2207,7 @@ def auto_return_on_verdict(slug: str, card: dict[str, Any], stage_id: str,
         mark_blocked(slug, root_id, stage_id,
                      f"「{stage_name}」报告结论不通过，自动退回派发失败: {type(e).__name__}: {e}")
         return False
-    agent = resolve_stage_agent(to_stage)
+    agent = resolve_stage_agent(to_stage, slug)
     now = int(time.time())
     with wb_connect() as c:
         c.execute("UPDATE flow_cards SET stage=?,stage_status='running',round=?,"
@@ -2186,7 +2237,7 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
     """
     runtime = agent.get("runtime") or {}
     cfg = load_ai_team_config()
-    role = str(runtime.get("role") or bound_role_for_stage(stage_id))
+    role = str(runtime.get("role") or bound_role_for_stage(stage_id, slug))
     options = role_model_options(role)
     model = (model_override or "").strip() or options[0]
     switched = bool(model_override) and model != options[0]
@@ -2324,7 +2375,7 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
     """
     root_id = card["root_task_id"]
     stage = STAGE_BY_ID[stage_id]
-    agent = resolve_stage_agent(stage_id)
+    agent = resolve_stage_agent(stage_id, slug)
     profile_name = agent.get("hermes_profile") or agent.get("id") or "default"
     card_title, card_body = card.get("title") or "", card.get("body") or ""
     if root_id.startswith("t_") and (not card_title):
@@ -2350,7 +2401,7 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
             slug, root_id, stage_id, stage, agent, card_title, card_body,
             meta, wd, up, idx, round_no, extra or "", model_override=model_override,
             module=module)
-        role = str(runtime.get("role") or bound_role_for_stage(stage_id))
+        role = str(runtime.get("role") or bound_role_for_stage(stage_id, slug))
         model = (model_override or "").strip() or role_model_options(role)[0]
         provider = ""
         anchor = wd or str(out_file.parent.parent.parent)
@@ -2416,7 +2467,7 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
         args += ["--workspace", "dir:" + wd]
     provider, model = split_model(agent.get("model", ""), agent.get("provider", ""))
     if local_runtime and load_ai_team_config().get("enabled", True):
-        role = str(runtime.get("role") or bound_role_for_stage(stage_id))
+        role = str(runtime.get("role") or bound_role_for_stage(stage_id, slug))
         # flow_attempts.model 记录本轮真实执行模型，供界面与审计追溯切换历史
         model = (model_override or "").strip() or role_model_options(role)[0]
         provider = ""
@@ -2460,7 +2511,7 @@ def start_flow(slug: str, root_id: str, auto_dispatch: bool = True) -> dict[str,
             if not c.execute("SELECT 1 FROM tasks WHERE id=?", (root_id,)).fetchone():
                 raise FileNotFoundError("任务不存在")
     nid = create_stage_task(slug, card, "plan", 1)
-    agent = resolve_stage_agent("plan")
+    agent = resolve_stage_agent("plan", slug)
     now = int(time.time())
     with wb_connect() as c:
         c.execute(
@@ -2482,9 +2533,9 @@ def mark_blocked(slug: str, root_id: str, stage: str, reason: str) -> None:
     status = "waiting_input" if waiting else "blocked"
     question = (f"「{STAGE_BY_ID.get(stage, {}).get('name', stage)}」遇到问题：{reason}\n"
                  "请补充说明后点「回复并继续」（将重试当前阶段），或点「重试当前阶段」/「退回重做」。") if waiting else ""
-    if (looks_like_quota(reason) and stage_runtime(stage)
-            and AI_TEAM_SWITCHABLE.get(bound_role_for_stage(stage))):
-        opts = role_model_options(bound_role_for_stage(stage))[1:]
+    if (looks_like_quota(reason) and stage_runtime(stage, slug)
+            and AI_TEAM_SWITCHABLE.get(bound_role_for_stage(stage, slug))):
+        opts = role_model_options(bound_role_for_stage(stage, slug))[1:]
         hint = ("疑似模型额度/限流问题：可点「🔄 切换模型重试」显式切换到已登记的备用模型"
                 + ("（" + "、".join(opts) + "）" if opts else "（当前未登记备用模型，请先在「Agent 与阶段 → 成员模型方案」添加）")
                 + "；工具不会自动换模型。")
@@ -2562,7 +2613,7 @@ def advance_stage(slug: str, card: sqlite3.Row, native_status_row: sqlite3.Row) 
             flow_event(slug, card["root_task_id"], "human", "await_human", "四环节已完成，等待人工验收")
         return
     next_id = STAGE_IDS[idx + 1]
-    agent = resolve_stage_agent(next_id)
+    agent = resolve_stage_agent(next_id, slug)
     prev_id = card["current_task_id"]
     nid = create_stage_task(slug, dict(card), next_id, card["round"], parents=[prev_id])
     with wb_connect() as c:
@@ -2727,7 +2778,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_PATCH(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         try:
-            self.api_patch(urllib.parse.unquote(parsed.path), self.body_json())
+            self.api_patch(urllib.parse.unquote(parsed.path), self.body_json(),
+                           urllib.parse.parse_qs(parsed.query))
         except FileNotFoundError as e:
             self.error(404, str(e))
         except ValueError as e:
@@ -2775,7 +2827,11 @@ class Handler(BaseHTTPRequestHandler):
             self.json({
                 "ok": True,
                 "agents": agents,
-                "stage_agents": reg["stage_agents"],
+                "stage_agents": stage_agents_for(board) if board else reg["stage_agents"],
+                "default_stage_agents": reg["stage_agents"],
+                "stage_agents_scope": ("project" if board and project_agents(board)["team_configured"]
+                                       else "inherited"),
+                "board": board,
                 "stages": STAGE_DEFS,
                 "registry_path": str(AGENTS_JSON),
                 "installed": discover_installed_agents(),
@@ -3211,7 +3267,7 @@ class Handler(BaseHTTPRequestHandler):
                 new_round = int(card["round"]) + 1
                 round_guard(card, new_round, bool(data.get("force")))
                 nid = create_stage_task(slug, dict(card), stage_id, new_round, extra="人工回复：" + ans)
-                agent = resolve_stage_agent(stage_id)
+                agent = resolve_stage_agent(stage_id, slug)
                 with wb_connect() as c:
                     c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',round=?,"
                               "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
@@ -3226,8 +3282,8 @@ class Handler(BaseHTTPRequestHandler):
                 stage_id = card["stage"]
                 if stage_id not in STAGE_IDS:
                     raise ValueError("仅四环节中的卡可以切换模型")
-                bound = stage_runtime(stage_id)
-                role = str(bound.get("role") or bound_role_for_stage(stage_id))
+                bound = stage_runtime(stage_id, slug)
+                role = str(bound.get("role") or bound_role_for_stage(stage_id, slug))
                 if not bound:
                     raise ValueError("本机执行通道未启用或未绑定到四环节，模型由 Hermes Profile 决定，请在「Agent 与阶段」中修改 Agent 模型")
                 if not AI_TEAM_SWITCHABLE.get(role):
@@ -3251,7 +3307,7 @@ class Handler(BaseHTTPRequestHandler):
                          + f"。原因：{reason}。上游已通过的交付物仍有效，请按本阶段职责继续执行。")
                 nid = create_stage_task(slug, dict(card), stage_id, new_round,
                                        extra=extra, model_override=model)
-                agent = resolve_stage_agent(stage_id)
+                agent = resolve_stage_agent(stage_id, slug)
                 with wb_connect() as c:
                     c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',round=?,"
                               "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
@@ -3291,7 +3347,7 @@ class Handler(BaseHTTPRequestHandler):
                                       "AND root_task_id=? AND stage IN (" + marks + ")",
                                       (slug, root_id, *downstream))
                     nid = create_stage_task(slug, dict(card), to_stage, new_round, extra=reason)
-                    agent = resolve_stage_agent(to_stage)
+                    agent = resolve_stage_agent(to_stage, slug)
                     with wb_connect() as c:
                         c.execute("UPDATE flow_cards SET stage=?,stage_status='running',round=?,"
                                   "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
@@ -3308,7 +3364,7 @@ class Handler(BaseHTTPRequestHandler):
                     stage_id = card["stage"] if card["stage"] in STAGE_IDS else "plan"
                     nid = create_stage_task(slug, dict(card), stage_id, new_round,
                                             extra=card["blocked_reason"] or "重试当前阶段")
-                    agent = resolve_stage_agent(stage_id)
+                    agent = resolve_stage_agent(stage_id, slug)
                     with wb_connect() as c:
                         # create_stage_task 已提交直连执行器，成员实际在跑；写 running 而不是 queued，
                         # 避免执行器抢先写 running 后被这里回退、界面长时间显示「排队中」。
@@ -3339,8 +3395,10 @@ class Handler(BaseHTTPRequestHandler):
                     clean[k] = v
             with wb_connect() as c:
                 c.execute(
-                    "INSERT OR REPLACE INTO project_agents(board_slug,default_agent,stage_agents,updated_at) "
-                    "VALUES(?,?,?,?)",
+                    "INSERT INTO project_agents(board_slug,default_agent,stage_agents,updated_at) "
+                    "VALUES(?,?,?,?) ON CONFLICT(board_slug) DO UPDATE SET "
+                    "default_agent=excluded.default_agent,stage_agents=excluded.stage_agents,"
+                    "updated_at=excluded.updated_at",
                     (slug, default_a, json.dumps(clean, ensure_ascii=False), int(time.time())),
                 )
             self.json({"ok": True, "project_agents": project_agents(slug)})
@@ -3431,7 +3489,8 @@ class Handler(BaseHTTPRequestHandler):
         self.error(404, "未知接口")
 
     # --- PATCH /api ---
-    def api_patch(self, path: str, data: dict[str, Any]) -> None:
+    def api_patch(self, path: str, data: dict[str, Any],
+                  query: dict[str, list[str]] | None = None) -> None:
         parts = [p for p in path.split("/") if p]
         if parts == ["api", "stage-agents"]:
             reg = load_registry()
@@ -3439,6 +3498,21 @@ class Handler(BaseHTTPRequestHandler):
             stages = data.get("stage_agents") or {}
             if not isinstance(stages, dict):
                 raise ValueError("stage_agents 必须是对象")
+            board = str((query or {}).get("board", [""])[0]).strip()
+            if board:
+                if data.get("reset"):
+                    with wb_connect() as c:
+                        c.execute("UPDATE project_agents SET team_stage_agents='{}',updated_at=? "
+                                  "WHERE board_slug=?", (int(time.time()), board))
+                    self.json({"ok": True, "stage_agents": stage_agents_for(board),
+                               "scope": "inherited", "board": board,
+                               "default_stage_agents": reg["stage_agents"]})
+                    return
+                # 项目级：只写当前项目的四环节分配，其他项目与工程级默认都不变
+                effective = save_project_stage_agents(board, stages)
+                self.json({"ok": True, "stage_agents": effective, "scope": "project",
+                           "board": board, "default_stage_agents": reg["stage_agents"]})
+                return
             for k, v in stages.items():
                 if k not in STAGE_IDS:
                     raise ValueError("未知阶段: " + k)
@@ -3447,7 +3521,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("未知 Agent: " + v)
                 reg["stage_agents"][k] = v
             save_registry(reg)
-            self.json({"ok": True, "stage_agents": reg["stage_agents"], "scope": "global"})
+            self.json({"ok": True, "stage_agents": reg["stage_agents"], "scope": "default",
+                       "note": "仅作为未单独配置的新项目默认分配，不影响已有项目的项目级设置"})
             return
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "agents":
             name = parts[2]
