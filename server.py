@@ -979,6 +979,31 @@ def _find_codex_bin() -> Path | None:
     return None
 
 
+def _find_workbuddy_cli(cfg: dict[str, Any]) -> Path:
+    """状态面板显示真实执行入口：内置 codebuddy CLI 脚本，而非桌面端 exe。"""
+    raw = str(cfg.get("workbuddy_cli") or "").strip()
+    if raw and Path(raw).is_file():
+        return Path(raw)
+    roots = [Path("D:/Software/WorkBuddy"),
+             Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "WorkBuddy",
+             Path("C:/Program Files/WorkBuddy")]
+    bin_dir = str(cfg.get("workbuddy_bin_dir") or "").strip()
+    if bin_dir:
+        roots.insert(0, Path(bin_dir))
+    for root in roots:
+        if not root.is_dir():
+            continue
+        cands = sorted(root.glob("versions/*/resources/app.asar.unpacked/cli/bin/codebuddy"),
+                       key=lambda p: p.parts[-3], reverse=True)
+        if cands:
+            return cands[0]
+        for name in ("codebuddy", "codebuddy.cmd", "cbc", "cbc.cmd"):
+            p = root / "bin" / name
+            if p.is_file():
+                return p
+    return Path("")
+
+
 def ai_team_status(deep: bool = False) -> dict[str, Any]:
     cfg = load_ai_team_config()
     local = Path(os.environ.get("LOCALAPPDATA", ""))
@@ -989,7 +1014,7 @@ def ai_team_status(deep: bool = False) -> dict[str, Any]:
         matches = sorted((local / "Programs" / "Reasonix" / "versions").glob("v*/reasonix-cli.exe"))
         reasonix = matches[-1] if matches else Path("")
     opencode = local / "Programs" / "@opencode-aidesktop" / "resources" / "opencode-cli.exe"
-    wb = Path("D:/Software/WorkBuddy/WorkBuddy.exe")
+    wb = _find_workbuddy_cli(cfg)
     rm = cfg["role_models"]
     members = [
         {"role": "docs", "label": "Codex · 策划文档",

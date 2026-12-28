@@ -135,21 +135,24 @@ def main() -> int:
                 c.execute(f"DELETE FROM {t} WHERE board_slug=? AND task_id=?", (board, tid))
             for t in ("flow_events", "flow_cards"):
                 c.execute(f"DELETE FROM {t} WHERE board_slug=? AND root_task_id=?", (board, tid))
-        # 用伪造 row 验证轮次上限
+        # 用伪造 row 验证轮次上限（上限由本机流程策略决定，不写死 3）
+        cap = int(server.load_flow_policy().get("max_rounds") or 3)
+
         class Fake:
-            round = 3
+            round = cap
         try:
-            server.round_guard(Fake(), 4, False)
+            server.round_guard(Fake(), cap + 1, False)
             check("轮次上限拦截", False)
         except ValueError:
             check("轮次上限拦截", True)
-        server.round_guard(Fake(), 4, True)
+        server.round_guard(Fake(), cap + 1, True)
         check("轮次上限人工强制放行", True)
 
     # 7. 流程策略与模板持久化
     pol = server.load_flow_policy()
     tpl = server.load_flow_templates()
-    check("流程策略与四环节模板", pol["auto_complete"] == "manual" and pol["max_rounds"] == 3 and len(tpl) == 4)
+    check("流程策略与四环节模板",
+          pol["auto_complete"] == "manual" and 1 <= int(pol["max_rounds"]) <= 20 and len(tpl) == 4)
 
     # 8. Gateway 离线回退逻辑存在且不会与在线 Gateway 争抢
     check("Gateway 在线不重复 CLI dispatch", callable(server.maybe_dispatch) and "webapp_ok" in server.gateway_status())
@@ -296,6 +299,11 @@ def main() -> int:
     import ai_team_runner
     wb_cli = ai_team_runner.find_workbuddy_cli()
     check("WorkBuddy 内置 CLI 可定位", bool(wb_cli and wb_cli.is_file()), str(wb_cli or ""))
+    _, st_wb = req("/api/ai-team/status")
+    wb_member = next((m for m in st_wb.get("members", []) if m["role"] == "workbuddy"), {})
+    check("状态面板显示 WorkBuddy CLI 入口",
+          Path(str(wb_member.get("path") or "")).name in ("codebuddy", "codebuddy.cmd"),
+          str(wb_member.get("path") or ""))
     rc_wb = server.runner_command("workbuddy", wd, bf, of, server.load_ai_team_config(), "hy4-preview")
     check("直连命令不含 Hermes 协调提示词", "--role workbuddy" in rc_wb
           and "--model" in rc_wb and "kanban_complete" not in rc_wb)
