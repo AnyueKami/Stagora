@@ -6,11 +6,12 @@
   "codex_bin_dir": "",
   "workbuddy_cli": "",
   "workbuddy_bin_dir": "",
-  "workbuddy_model": "hy4.1flash",
+  "workbuddy_model": "hy4-preview",
+  "workbuddy_env": {},
   "role_models": {
     "docs": { "model": "gpt-6.3-astra", "fallbacks": [] },
     "code": { "model": "deepseek-v4.1-flash", "fallbacks": [] },
     "review": { "model": "opencode/hy4-flash-free", "fallbacks": [] },
-    "workbuddy": { "model": "hy4.1flash", "fallbacks": ["hy4"] }
+    "workbuddy": { "model": "hy4-preview", "fallbacks": ["hy4-preview-x"] }
   }
 }

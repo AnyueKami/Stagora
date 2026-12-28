@@ -330,6 +330,32 @@ def main() -> int:
               f"cmd={cmd[:2] if cmd else ''} err={(probe.stderr or '')[:120] if probe else ''}")
         brief_smoke.unlink(missing_ok=True)
 
+    # 9b2. WorkBuddy CLI 未登录诊断：exit 0 + 空 stdout + stderr Authentication required
+    hint = ai_team_runner.cli_failure_hint(
+        "Authentication required. Please use /login command to sign in to your account")
+    check("CLI 未登录错误可识别并给出登录指引",
+          "未登录" in hint and "/login" in hint and "workbuddy_env" in hint, hint)
+    src_runner = (ROOT / "ai_team_runner.py").read_text(encoding="utf-8")
+    check("空输出时把 CLI stderr/登录提示写进错误",
+          'result["error"] = hint or reason' in src_runner
+          and 'result["stderr_tail"]' in src_runner)
+    cfg_tmp = server.TMP_DIR / "smoke-wb-env.json"
+    cfg_tmp.write_text(json.dumps(
+        {"workbuddy_env": {"CODEBUDDY_API_KEY": "smoke-only", "BAD_KEY": "x"}},
+        ensure_ascii=False), encoding="utf-8")
+    orig_cfg_json = ai_team_runner.AI_TEAM_JSON
+    try:
+        ai_team_runner.AI_TEAM_JSON = cfg_tmp
+        ov = ai_team_runner.workbuddy_env_overrides()
+        env_injected = ai_team_runner.build_env("read-only", 60)
+    finally:
+        ai_team_runner.AI_TEAM_JSON = orig_cfg_json
+        cfg_tmp.unlink(missing_ok=True)
+    check("WorkBuddy 凭据只注入 CODEBUDDY_* 前缀",
+          ov == {"CODEBUDDY_API_KEY": "smoke-only"}
+          and env_injected.get("CODEBUDDY_API_KEY") == "smoke-only"
+          and "BAD_KEY" not in env_injected)
+
     # 9c. 直连执行端到端（stub runner，不调用真实模型，不创建 Hermes 协调者任务）
     stub = server.TMP_DIR / "smoke-stub-runner.py"
     stub.write_text(

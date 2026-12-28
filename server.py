@@ -2133,7 +2133,9 @@ def _execute_local_stage(slug: str, root_id: str, stage_id: str, round_no: int,
               and out_file.is_file() and out_file.stat().st_size > 0)
         err = str(info.get("error") or "").strip()
         if not ok and not err:
-            err = (p.stderr or "").strip()[-600:] or f"成员执行失败（exit {p.returncode}）"
+            # 成员 CLI 可能 exit 0 且 stdout 无 JSON，只把原因写在 stderr；优先带回诊断信息
+            err = (str(info.get("stderr_tail") or "").strip()
+                   or (p.stderr or "").strip())[-600:] or f"成员执行失败（exit {p.returncode}）"
         summary = str(info.get("message") or out_file.name if ok else err)[:600]
         ended = int(time.time())
         with wb_connect() as c:

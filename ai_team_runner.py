@@ -80,11 +80,29 @@ def find_codex_bin_dir() -> Path | None:
     return None
 
 
+def workbuddy_env_overrides() -> dict[str, str]:
+    """本机可选注入 WorkBuddy CLI 凭据/网关环境变量（只认 CODEBUDDY_* 前缀）。
+
+    写在 data/ai-team.json 的 workbuddy_env 里，属于本机配置，不入库；
+    只透传键名，不在日志/结果里回显取值。
+    """
+    try:
+        cfg = json.loads(AI_TEAM_JSON.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    raw = cfg.get("workbuddy_env")
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items()
+            if str(k).startswith("CODEBUDDY_") and str(v).strip()}
+
+
 def build_env(sandbox: str, timeout: int) -> dict[str, str]:
     env = os.environ.copy()
     env["AI_TEAM_DOCS_SANDBOX"] = sandbox
     env["AI_TEAM_TIMEOUT"] = str(timeout)
     env["PYTHONIOENCODING"] = "utf-8"
+    env.update(workbuddy_env_overrides())
     codex_dir = find_codex_bin_dir()
     if codex_dir:
         # team.py 的 docs 分支会在 PATH 中找 C:\Program Files\WindowsApps\OpenAI.Codex_*\codex.exe
@@ -164,6 +182,22 @@ def workbuddy_command(wb_cli: Path, model: str, task: str) -> list[str] | None:
             return None
         return [str(node), str(wb_cli)] + args
     return [str(wb_cli)] + args
+
+
+def cli_failure_hint(stderr: str) -> str:
+    """把成员 CLI 的 stderr 翻译成工作台里可直接照做的中文提示。
+
+    codebuddy -p 未登录时会 exit 0、stdout 为空、stderr 写 Authentication required，
+    只看 stdout 会误报「成员输出为空」，掩盖真正要做的登录动作。
+    """
+    low = (stderr or "").lower()
+    if ("authentication required" in low or "please use /login" in low
+            or "authentication failed" in low or "no valid authsession" in low):
+        return ("WorkBuddy CLI 未登录或登录态失效：请在本机终端运行 codebuddy 进入交互模式执行 /login，"
+                "或在 data/ai-team.json 的 workbuddy_env 注入 CODEBUDDY_API_KEY 后重试")
+    if "model" in low and any(word in low for word in ("not supported", "unsupported", "invalid model")):
+        return "成员 CLI 不接受指定模型，请在「🎛 成员模型方案」改成该 CLI 实际支持的模型 ID"
+    return ""
 
 
 def looks_failed(role: str, text: str) -> tuple[bool, str]:
@@ -296,9 +330,12 @@ def main() -> int:
     stderr_tail = (p.stderr or "").strip()[-1200:]
     if stderr_tail:
         result["stderr_tail"] = stderr_tail
+    hint = cli_failure_hint(stderr_tail)
     if p.returncode != 0:
         result["error"] = "成员执行失败（exit " + str(p.returncode) + "）"
-        if stderr_tail:
+        if hint:
+            result["error"] += ": " + hint
+        elif stderr_tail:
             result["error"] += ": " + stderr_tail[-300:]
         print(json.dumps(result, ensure_ascii=False))
         return p.returncode or 1
@@ -306,7 +343,9 @@ def main() -> int:
     text = (p.stdout or "").strip()
     bad, reason = looks_failed(a.role, text)
     if bad:
-        result["error"] = reason
+        result["error"] = hint or reason
+        if not hint and stderr_tail and reason == "成员输出为空":
+            result["error"] += "；CLI stderr: " + stderr_tail[-300:]
         print(json.dumps(result, ensure_ascii=False))
         return 4
 
