@@ -6,6 +6,7 @@
   "auto_return_stage": "impl",
   "review_mode": "blocking_only",
   "max_auto_returns": 2,
+  "verify_mode": "light",
   "stage_timeout_hint": 1800,
   "updated_at": 0
 }
