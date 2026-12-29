@@ -646,8 +646,9 @@ def main() -> int:
         server.FLOW_POLICY_JSON = cfg_orig2
         cfg_tmp3.unlink(missing_ok=True)
 
-    orig_create2, orig_dispatch2, orig_policy2 = (server.create_stage_task, server.maybe_dispatch,
-                                                  server.load_flow_policy)
+    orig_create2, orig_dispatch2, orig_policy2, orig_preflight = (
+        server.create_stage_task, server.maybe_dispatch, server.load_flow_policy,
+        server.verify_preflight)
     cid = ""
     try:
         code, d = req(f"/api/boards/{board}/issues",
@@ -663,6 +664,7 @@ def main() -> int:
             cardc = dict(c.execute("SELECT * FROM flow_cards WHERE board_slug=? AND root_task_id=?",
                                    (board, cid)).fetchone())
         server.create_stage_task = lambda *a, **k: "local:smokecond-next"
+        server.verify_preflight = lambda *a, **k: ""
         server.maybe_dispatch = lambda *a, **k: None
         server.load_flow_policy = lambda: {**orig_policy2(), "review_mode": "blocking_only",
                                            "max_auto_returns": 2}
@@ -712,6 +714,7 @@ def main() -> int:
         check("阻塞项=0 时结论 needs_changes 判附条件通过而非退回", False, str(e)[:160])
     finally:
         server.create_stage_task, server.maybe_dispatch = orig_create2, orig_dispatch2
+        server.verify_preflight = orig_preflight
         server.load_flow_policy = orig_policy2
         if cid:
             with server.wb_connect() as c:
@@ -719,6 +722,59 @@ def main() -> int:
                     c.execute(f"DELETE FROM {t} WHERE board_slug=? AND task_id=?", (board, cid))
                 for t in ("flow_events", "flow_cards", "flow_attempts"):
                     c.execute(f"DELETE FROM {t} WHERE board_slug=? AND root_task_id=?", (board, cid))
+
+    # 9g. 轻量验收：上游去重 / 最小输入切片 / 0-token 前置校验 / 验收模式策略
+    vdir = server.TMP_DIR / "smoke-verify"
+    vdir.mkdir(parents=True, exist_ok=True)
+    try:
+        big_plan = vdir / "plan.md"
+        big_plan.write_text("# 方案\n## 背景\n" + "内容" * 6000
+                            + "\n## 目标与范围\n- 范围：本卡\n## 验收标准\n- AC1\n## 测试用例\n- TC1\n",
+                            encoding="utf-8")
+        dup = [
+            {"stage": "plan", "filename": "plan.md", "path": str(big_plan), "size": big_plan.stat().st_size},
+            {"stage": "impl", "filename": "plan.md", "path": str(big_plan), "size": big_plan.stat().st_size},
+            {"stage": "impl", "filename": "verify-report.md", "path": str(vdir / "verify-report.md"), "size": 10},
+            {"stage": "impl", "filename": "implementation.md", "path": str(vdir / "implementation.md"), "size": 10},
+        ]
+        picked = server.prompt_upstream(board, "smoke-verify", "verify", 1, dup)
+        check("轻量验收：上游去重、排除上轮报告并切片 plan.md",
+              [u["filename"] for u in picked] == ["plan-excerpt.md", "implementation.md"]
+              and Path(picked[0]["path"]).stat().st_size < big_plan.stat().st_size // 2,
+              f"files={[u['filename'] for u in picked]}")
+        orig_emi, orig_spd = server.ensure_issue_meta, server.stage_project_dir
+        try:
+            server.ensure_issue_meta = lambda *a, **k: {"issue_key": "SMOKE-V", "module": "未分类"}
+            server.stage_project_dir = lambda *a, **k: vdir
+            check("④ 0-token 前置校验：缺产物时拦截",
+                  bool(server.verify_preflight(board, "smoke-verify", {"title": "x"})))
+            (vdir / "implementation.md").write_text("# 实现\n", encoding="utf-8")
+            (vdir / "review.md").write_text(
+                "# 评审\n## 结论：needs_changes\n- 阻塞项（P0/P1 且实施可修）: 0\n", encoding="utf-8")
+            check("④ 0-token 前置校验：产物与结论齐备时放行",
+                  server.verify_preflight(board, "smoke-verify", {"title": "x"}) == "")
+        finally:
+            server.ensure_issue_meta, server.stage_project_dir = orig_emi, orig_spd
+        cfg_orig3, cfg_tmp4 = server.FLOW_POLICY_JSON, server.TMP_DIR / "smoke-policy-verify.json"
+        try:
+            server.FLOW_POLICY_JSON = cfg_tmp4
+            pv = server.save_flow_policy({"verify_mode": "light"})
+            badv = False
+            try:
+                server.save_flow_policy({"verify_mode": "whatever"})
+            except ValueError:
+                badv = True
+            src_app = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+            check("轻量验收模式策略校验与任务单限长",
+                  pv["verify_mode"] == "light" and badv
+                  and "报告不超过 10 行" in src_server
+                  and "③ 移交人工确认" in src_server
+                  and "fp-verify-mode" in src_app)
+        finally:
+            server.FLOW_POLICY_JSON = cfg_orig3
+            cfg_tmp4.unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(vdir, ignore_errors=True)
 
     # 10. 启动/停止/备份脚本与落档文档齐全
     files = ["start.bat", "stop.bat", "backup.bat", "docs/阶段2B-上线前必测与落档报告.md"]

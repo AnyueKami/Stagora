@@ -44,7 +44,7 @@
     retried: "重试阶段", error: "推进器异常",
     paused: "已暂停", resumed: "已恢复", question: "人工提问", answered: "人工回复",
     auto_completed: "自动完成", model_switched: "切换成员模型",
-    stage_rejected: "结论不通过", auto_returned: "按结论自动退回",
+    stage_rejected: "结论不通过", auto_returned: "按结论自动退回", verify_skipped: "跳过AI验收",
     verdict_rejected: "等待人工处理", verdict_conditional_pass: "附条件通过",
   };
 
@@ -607,6 +607,13 @@
           <div class="form-row"><label for="fp-max-returns">单卡自动退回次数上限（0=不限）</label>
             <input id="fp-max-returns" class="input" type="number" min="0" max="20" value="${esc(p.max_auto_returns ?? 2)}" />
             <div class="field-note">达到上限、或本轮阻塞项没有比上轮减少（疑似无进展/范围扩张）时，自动转人工处理，避免在 ②↔③ 之间空转。</div></div>
+          <div class="form-row"><label for="fp-verify-mode">④ 验收测试模式（省额度）</label>
+            <select id="fp-verify-mode" class="select">
+              <option value="light"${p.verify_mode !== "full" && p.verify_mode !== "skip" ? " selected" : ""}>轻量抽检（默认）：平台先做 0-token 校验，③ 结论移交人工，模型只读最小清单并限 10 行报告</option>
+              <option value="full"${p.verify_mode === "full" ? " selected" : ""}>沿用主用模型：仍去重与限长，但不降级模型</option>
+              <option value="skip"${p.verify_mode === "skip" ? " selected" : ""}>跳过 AI 验收：③ 通过后直接交人工验收，不再消耗模型额度</option>
+            </select>
+            <div class="field-note">③/④ 的上游交付物已按路径去重并切片，避免把几十 KB 方案与上轮长报告每轮重读一遍。</div></div>
           <div class="form-row"><label for="fp-return-stage">自动退回目标环节</label>
             <select id="fp-return-stage" class="select">
               <option value="plan"${p.auto_return_stage === "plan" ? " selected" : ""}>① 策划方案</option>
@@ -644,6 +651,7 @@
           auto_return_stage: $("#fp-return-stage").value,
           review_mode: $("#fp-review-mode").value,
           max_auto_returns: Number($("#fp-max-returns").value),
+          verify_mode: $("#fp-verify-mode").value,
         })});
         toast("流程策略已保存，所有项目生效");
         await loadFlowSettings();

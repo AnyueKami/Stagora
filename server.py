@@ -708,6 +708,8 @@ DEFAULT_FLOW_POLICY: dict[str, Any] = {
     # 阻塞项=0 即使结论是 needs_changes 也判为「附条件通过」；strict=任何不通过都退回
     "review_mode": "blocking_only",
     "max_auto_returns": 2,          # 单卡自动退回次数上限（0=不限），超出转人工，避免来回空转
+    # ④ 验收模式：light=平台规则层+最小输入+轻量模型抽检；full=沿用成员主用模型；skip=跳过 AI 验收直接人工
+    "verify_mode": "light",
     "updated_at": 0,
 }
 
@@ -738,6 +740,8 @@ def save_flow_policy(p: dict[str, Any]) -> dict[str, Any]:
     cur["auto_return_stage"] = target
     if cur.get("review_mode") not in ("blocking_only", "strict"):
         raise ValueError("review_mode 仅支持 blocking_only（仅阻塞项退回）或 strict（严格）")
+    if cur.get("verify_mode") not in ("light", "full", "skip"):
+        raise ValueError("verify_mode 仅支持 light（轻量抽检）、full（主用模型全量）或 skip（跳过 AI 验收）")
     try:
         cur["max_auto_returns"] = max(0, min(20, int(cur.get("max_auto_returns", 2))))
     except Exception:
@@ -2098,9 +2102,16 @@ def stage_artifacts(slug: str, native_task_id: str) -> list[dict[str, Any]]:
 
 
 def upstream_artifacts(slug: str, root_id: str, before_stage: str) -> list[dict[str, str]]:
+    """按文件路径去重后的上游交付物。
+
+    直连执行每次运行都会返回归档目录的全部文件，历史轮次累加会把同一批文件
+    列出几十遍（真实卡出现过 36 条重复），既污染界面也让任务单反复要求模型
+    重读整份方案。这里按绝对路径去重，保证每个文件只出现一次。
+    """
     order = STAGE_IDS
     idx = order.index(before_stage) if before_stage in order else -1
     out = []
+    seen: set[str] = set()
     with wb_connect() as c:
         rows = c.execute(
             "SELECT * FROM flow_attempts WHERE board_slug=? AND root_task_id=? ORDER BY id",
@@ -2111,9 +2122,101 @@ def upstream_artifacts(slug: str, root_id: str, before_stage: str) -> list[dict[
         if r["decision"] == "stale":
             continue
         for a in stage_artifacts(slug, r["native_task_id"]):
+            key = os.path.normcase(os.path.abspath(a["path"]))
+            if key in seen:
+                continue
+            seen.add(key)
             out.append({"stage": r["stage"], "filename": a["filename"], "path": a["path"],
                         "size": a["size"]})
     return out
+
+
+EXCERPT_HEADINGS = ("验收标准", "测试用例", "验收判定", "目标与范围", "范围", "阻塞判定", "验收口径")
+EXCERPT_MAX_CHARS = 8000
+
+
+def make_plan_excerpt(slug: str, root_id: str, stage_id: str, round_no: int,
+                      up: list[dict[str, str]]) -> dict[str, str] | None:
+    """从 plan.md 切出与验收/范围相关的章节，避免把几十 KB 全文喂给评审/验收模型。"""
+    plan = next((u for u in up if u.get("filename") == "plan.md"), None)
+    if not plan:
+        return None
+    src = Path(plan["path"])
+    if not src.is_file():
+        return None
+    try:
+        text = src.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if len(text) <= EXCERPT_MAX_CHARS:
+        return None
+    blocks = re.split(r"(?=^#{1,3}\s)", text, flags=re.M)
+    picked = [b for b in blocks if re.match(r"^#{1,3}\s", b)
+              and any(k in b.splitlines()[0] for k in EXCERPT_HEADINGS)]
+    excerpt = "\n".join(picked).strip() if picked else text[:EXCERPT_MAX_CHARS]
+    excerpt = excerpt[:EXCERPT_MAX_CHARS]
+    header = (f"> 本文件为 `plan.md` 的验收相关摘录（原文 {len(text)} 字符，"
+              f"摘录 {len(excerpt)} 字符）。完整方案见：{src}\n"
+              "> 只需在摘录不足以判定时再按需读取原文对应章节，不要全文重读。\n\n")
+    out = TMP_DIR / f"aiteam-excerpt-{slug}-{root_id}-{stage_id}-r{round_no}.md"
+    out.write_text(header + excerpt, encoding="utf-8")
+    return {"stage": "plan 摘录", "filename": "plan-excerpt.md", "path": str(out),
+            "size": out.stat().st_size}
+
+
+def prompt_upstream(slug: str, root_id: str, stage_id: str, round_no: int,
+                    up: list[dict[str, str]]) -> list[dict[str, str]]:
+    """③/④ 只拿最小必要清单；不重复列历史轮次、不把上轮长报告当必读。"""
+    if stage_id not in ("review", "verify"):
+        return up
+    allow = {"plan.md", "implementation.md", "review.md"} if stage_id == "verify" \
+        else {"plan.md", "implementation.md"}
+    chosen: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for u in up:
+        fn = u.get("filename") or ""
+        if fn not in allow:
+            continue
+        key = os.path.normcase(os.path.abspath(u["path"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        chosen.append(u)
+    excerpt = make_plan_excerpt(slug, root_id, stage_id, round_no, chosen)
+    if excerpt:
+        chosen = [u for u in chosen if u.get("filename") != "plan.md"]
+        chosen.insert(0, excerpt)
+    return chosen
+
+
+def review_human_items(up: list[dict[str, str]]) -> str:
+    """从 ③ 的 review.md 抽取「待人工确认」小节，随 ④ 任务单移交人工。"""
+    report = next((u for u in up if u.get("filename") == "review.md"), None)
+    if not report or not Path(report["path"]).is_file():
+        return ""
+    try:
+        lines = Path(report["path"]).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    start = -1
+    for i, line in enumerate(lines):
+        if re.match(r"^#{1,4}\s", line) and ("待人工确认" in line or "需人工确认" in line):
+            start = i
+            break
+    if start >= 0:
+        picked = []
+        for line in lines[start:start + 14]:
+            if picked and re.match(r"^#{1,4}\s", line):
+                break
+            if line.strip():
+                picked.append(line)
+        if picked:
+            return "\n".join(picked[:12])
+    # 报告也可能用表格行（| 待人工确认 | AH-01 | ... |）记录，同样提取移交
+    rows = [ln.strip() for ln in lines
+            if ("待人工确认" in ln or "需人工确认" in ln)
+            and (ln.strip().startswith("|") or ln.strip().startswith("-"))]
+    return "\n".join(rows[:8])
 
 
 # ③/④ 报告结论判定：只认「结论标识行」，避免正文里的 FAIL/不通过/额度/余额不足等词被误判。
@@ -2312,7 +2415,8 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
                                agent: dict[str, Any], card_title: str, card_body: str,
                                meta: dict[str, Any], wd: str, up: list[dict[str, str]],
                                idx: int, round_no: int, extra: str,
-                               model_override: str = "", module: str = "") -> tuple[str, str, str]:
+                               model_override: str = "", module: str = "",
+                               light_verify: bool = False) -> tuple[str, str, str]:
     """生成独立任务单，由本机 ai-team 成员直连执行本阶段。
 
     model_override 为空时用成员模型方案里的主用模型；非空表示人工显式切换，
@@ -2332,6 +2436,9 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
     out_file = project_dir / fname
     brief_file = TMP_DIR / f"aiteam-brief-{slug}-{root_id}-{stage_id}-r{round_no}.md"
     ctx = project_context_block(slug, module, root_id, meta["issue_key"])
+    up = prompt_upstream(slug, root_id, stage_id, round_no, up)
+    model_label = (f"{model}（轻量验收模式，工作台指定）" if (stage_id == "verify" and light_verify)
+                   else f"{model}{'（人工显式切换，原主用模型 ' + options[0] + '）' if switched else ''}")
     brief = f"""# 【{project_name}｜{module}｜{meta['issue_key']}】{stage['name']} · 任务单（第 {round_no} 轮）
 
 {ctx}
@@ -2345,7 +2452,7 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
 所有交付文件写入此目录，产物文件名：{fname}
 
 ## 本次指定模型
-{model}{'（人工显式切换，原主用模型 ' + options[0] + '）' if switched else ''}
+{model_label}
 本阶段由工作台通过 CLI 指定上述模型执行。你只需专注完成本阶段职责并写出交付物；无需自行核对模型名称、授权状态或切换模型。若模型调用失败，由工作台统一处理。
 
 ## 本阶段职责
@@ -2377,6 +2484,20 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
                   "  - 建议/范围外: <数字>\n"
                   "- 若结论为 `needs_changes` 但**阻塞项为 0**，工作台判为「附条件通过」继续推进，"
                   "待人工确认项随报告交人工验收；仅当阻塞项 > 0 才会自动退回上游。")
+    if stage_id == "review":
+        brief += ("\n\n## 轻量评审（控制 token 与输出）\n"
+                  "- 只读上面列出的最小文件清单；不要扫描项目目录，不要重读历史评审/验收报告。\n"
+                  "- 阻塞项最多列 5 条、待人工确认最多列 5 条、建议/范围外最多列 3 条，"
+                  "每条一行并写明证据文件；不要复制 `plan.md` 原文或完整测试用例表。")
+    elif stage_id == "verify":
+        brief += ("\n\n## 轻量验收（控制 token 与输出）\n"
+                  "- 只读上面列出的最小文件清单；平台已完成产物齐备与格式校验，"
+                  "不要扫描项目目录，不要重读上轮 `verify-report.md` 全文。\n"
+                  "- 报告不超过 10 行：结论行 + 三行汇总 + 最多 5 条未通过项（每条一行，"
+                  "写明证据文件或行号）；禁止复述验收标准、测试用例表与上游报告原文。")
+        human_items = review_human_items(up)
+        if human_items:
+            brief += ("\n\n## ③ 移交人工确认（随验收报告交人工，不得计为阻塞项）\n" + human_items)
     if extra:
         brief += "\n\n## 退回意见 / 特别说明\n" + extra
     brief_file.write_text(brief, encoding="utf-8")
@@ -2491,12 +2612,19 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
     cfg = load_ai_team_config()
     direct = bool(local_runtime and cfg.get("enabled", True))
     if direct:
+        role = str(runtime.get("role") or bound_role_for_stage(stage_id, slug))
+        verify_mode = str(load_flow_policy().get("verify_mode") or "light")
+        light_verify = (stage_id == "verify" and verify_mode == "light")
+        eff_override = (model_override or "").strip()
+        if light_verify and not eff_override:
+            opts = role_model_options(role)
+            if len(opts) > 1:
+                eff_override = opts[1]
         brief, brief_file, out_file = build_ai_team_stage_prompt(
             slug, root_id, stage_id, stage, agent, card_title, card_body,
-            meta, wd, up, idx, round_no, extra or "", model_override=model_override,
-            module=module)
-        role = str(runtime.get("role") or bound_role_for_stage(stage_id, slug))
-        model = (model_override or "").strip() or role_model_options(role)[0]
+            meta, wd, up, idx, round_no, extra or "", model_override=eff_override,
+            module=module, light_verify=light_verify)
+        model = eff_override or role_model_options(role)[0]
         provider = ""
         anchor = wd or str(out_file.parent.parent.parent)
         cmd = runner_command(role, anchor, brief_file, out_file, cfg, model)
@@ -2645,6 +2773,24 @@ def mark_blocked(slug: str, root_id: str, stage: str, reason: str) -> None:
                question[:600] if waiting else reason)
 
 
+def verify_preflight(slug: str, root_id: str, card: dict[str, Any]) -> str:
+    """④ 启动前的 0-token 机械校验：产物齐备、③ 结论可解析。返回空串表示通过。"""
+    meta = ensure_issue_meta(slug, root_id, card.get("title") or "")
+    module = safe_dirname(card.get("module") or meta.get("module") or "未分类")
+    folder = stage_project_dir(slug, module, meta["issue_key"])
+    missing = [f for f in ("implementation.md", "review.md")
+               if not (folder / f).is_file() or (folder / f).stat().st_size == 0]
+    if missing:
+        return "④ 验收前置校验未通过：" + "、".join(missing) + " 缺失或为空，不启动 AI 验收"
+    try:
+        text = (folder / "review.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "④ 验收前置校验未通过：无法读取 review.md"
+    if verdict_from_report(text).get("verdict") == "unknown":
+        return "④ 验收前置校验未通过：③ 的 review.md 缺少可解析的结论行/三行汇总"
+    return ""
+
+
 def round_guard(card: sqlite3.Row, new_round: int, force: bool = False) -> None:
     max_rounds = int(load_flow_policy().get("max_rounds") or 3)
     if new_round > max_rounds and not force:
@@ -2726,6 +2872,29 @@ def advance_stage(slug: str, card: sqlite3.Row, native_status_row: sqlite3.Row) 
             flow_event(slug, card["root_task_id"], "human", "await_human", "四环节已完成，等待人工验收")
         return
     next_id = STAGE_IDS[idx + 1]
+    if next_id == "verify":
+        policy = load_flow_policy()
+        why = verify_preflight(slug, card["root_task_id"], dict(card))
+        if why:
+            now = int(time.time())
+            with wb_connect() as c:
+                c.execute("UPDATE flow_cards SET stage='verify',stage_status='waiting_input',"
+                          "blocked_reason=?,waiting_question=?,updated_at=? "
+                          "WHERE board_slug=? AND root_task_id=?",
+                          (why[:1000], (why + "\n补齐交付物后点「重试当前阶段」继续。")[:1500],
+                           now, slug, card["root_task_id"]))
+            flow_event(slug, card["root_task_id"], "verify", "verdict_rejected", why)
+            return
+        if str(policy.get("verify_mode") or "light") == "skip":
+            now = int(time.time())
+            with wb_connect() as c:
+                c.execute("UPDATE flow_cards SET stage='human',stage_status='waiting_human',"
+                          "current_task_id=NULL,current_agent='',blocked_reason='',updated_at=? "
+                          "WHERE board_slug=? AND root_task_id=?",
+                          (now, slug, card["root_task_id"]))
+            flow_event(slug, card["root_task_id"], "human", "verify_skipped",
+                       "按流程设置跳过 AI 验收，③ 的待人工确认项随报告交人工验收")
+            return
     agent = resolve_stage_agent(next_id, slug)
     prev_id = card["current_task_id"]
     nid = create_stage_task(slug, dict(card), next_id, card["round"], parents=[prev_id])
@@ -3479,6 +3648,10 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if action == "retry":
                     stage_id = card["stage"] if card["stage"] in STAGE_IDS else "plan"
+                    if stage_id == "verify":
+                        why = verify_preflight(slug, root_id, dict(card))
+                        if why:
+                            raise ValueError(why)
                     nid = create_stage_task(slug, dict(card), stage_id, new_round,
                                             extra=card["blocked_reason"] or "重试当前阶段")
                     agent = resolve_stage_agent(stage_id, slug)
