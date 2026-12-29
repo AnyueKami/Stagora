@@ -11,6 +11,9 @@
 from __future__ import annotations
 
 import json
+import validation
+from runtime_locator import codex_directory
+from collections import defaultdict
 import mimetypes
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -97,6 +100,13 @@ STAGE_DEFS: list[dict[str, str]] = [
         "filename": "verify-report.md",
     },
 ]
+LEGACY_TEMPLATES = {s["id"]: s.copy() for s in STAGE_DEFS}
+STAGE_DEFS[2].update(name="③ 工程验证", hint="本地检查、关联回归与增量代码评审",
+    role="只评审本卡代码差异的正确性、边界和旧功能回归风险。检查结果由平台提供，不重复执行测试，不改代码。",
+    deliverable="列出可复现的缺陷、文件位置及未覆盖风险。")
+STAGE_DEFS[3].update(name="④ 功能验收", hint="按原始需求核对正常流程与用户可见结果",
+    role="从用户视角检查入口、主流程、最终状态和关键异常是否满足原始需求。只使用提供的行为证据，不重审代码。",
+    deliverable="每项简述预期、实测证据或待人工步骤。静态分析、自测描述不能代替实际运行。")
 STAGE_IDS = [s["id"] for s in STAGE_DEFS]
 STAGE_BY_ID = {s["id"]: s for s in STAGE_DEFS}
 
@@ -144,7 +154,8 @@ KNOWN_PROVIDERS = {
 
 DISPATCH_LOCK = threading.Lock()
 DISPATCH_HISTORY: list[dict[str, Any]] = []
-FLOW_LOCK = threading.Lock()
+FLOW_LOCK = threading.RLock()
+PROJECT_LOCKS = defaultdict(threading.Lock)
 LAST_DISPATCH: dict[str, float] = {}
 # ai-team 直连执行器：Hermes 不再跑协调者模型，阶段任务由 Stagora 直接调度成员 CLI
 # 并发策略：只有「② 实施开发」限制并发（默认 2，避免同一项目多个实施 Agent 同时改代码冲突）；
@@ -298,7 +309,11 @@ def init_wb_db() -> None:
                           ("waiting_question", "TEXT NOT NULL DEFAULT ''")):
             if col not in fcols:
                 c.execute("ALTER TABLE flow_cards ADD COLUMN " + col + " " + decl)
+        c.execute("CREATE TABLE IF NOT EXISTS project_checks (slug TEXT PRIMARY KEY, settings TEXT NOT NULL)")
         acols = {r["name"] for r in c.execute("PRAGMA table_info(flow_attempts)")}
+        for key in ("archive", "checks"):
+            if key not in acols:
+                c.execute(f"ALTER TABLE flow_attempts ADD COLUMN {key} TEXT NOT NULL DEFAULT ''")
         if "module" not in acols:
             c.execute("ALTER TABLE flow_attempts ADD COLUMN module TEXT NOT NULL DEFAULT '未分类'")
         if "error" not in acols:
@@ -763,7 +778,11 @@ def load_flow_templates() -> list[dict[str, str]]:
                     if item["id"] in by_id:
                         for k in ("name", "hint", "role", "deliverable", "filename"):
                             if by_id[item["id"]].get(k):
-                                item[k] = str(by_id[item["id"]][k])
+                                value = str(by_id[item["id"]][k])
+                                old = LEGACY_TEMPLATES[item["id"]][k]
+                                if value != old and not (k == "deliverable" and
+                                        value.startswith(old.split("，写入")[0] + "，写入项目文件夹并通过 kanban_complete")):
+                                    item[k] = value
     except Exception:
         pass
     return base
@@ -991,30 +1010,7 @@ def looks_like_quota(text: str) -> bool:
 
 
 def _find_codex_bin() -> Path | None:
-    cfg = load_ai_team_config()
-    raw = str(cfg.get("codex_bin_dir") or "").strip()
-    if raw and (Path(raw) / "codex.exe").is_file():
-        return Path(raw)
-    # Git Bash 的 readlink 能解析 WindowsApps 的 AppExecutionAlias（Python/PowerShell 常读不到 Target）
-    readlink = Path("C:/Program Files/Git/usr/bin/readlink.exe")
-    alias_root = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WindowsApps"
-    if readlink.is_file():
-        for folder in sorted(alias_root.glob("OpenAI.Codex_*")):
-            for link in folder.glob("*.exe"):
-                try:
-                    p = subprocess.run([str(readlink), str(link)], capture_output=True,
-                                       text=True, encoding="utf-8", errors="replace", timeout=10)
-                    parts = Path(p.stdout.strip()).parts
-                    for i, part in enumerate(parts):
-                        if part.lower().startswith("openai.codex_"):
-                            cand = Path(*parts[:i + 1]) / "app" / "resources" / "codex.exe"
-                            if cand.is_file():
-                                cfg["codex_bin_dir"] = str(cand.parent)
-                                save_ai_team_config(cfg)
-                                return cand.parent
-                except Exception:
-                    continue
-    return None
+    return codex_directory(load_ai_team_config().get("codex_bin_dir", ""))
 
 
 def _find_workbuddy_cli(cfg: dict[str, Any]) -> Path:
@@ -1070,7 +1066,12 @@ def ai_team_status(deep: bool = False) -> dict[str, Any]:
         m["fallbacks"] = item["fallbacks"]
         m["switchable"] = item["switchable"]
         m["lock_reason"] = "" if item["switchable"] else "模型由 ai-team skill 的 team.py 常量锁定并带前置校验，工作台不代改 skill"
-    out = {"ok": all(m["ok"] for m in members), "enabled": cfg.get("enabled", True),
+    for m in members:
+        if not m["ok"]:
+            m["reason"] = ("缺少 ai-team 的 team.py" if m["role"] == "docs" and not team_py.is_file()
+                           else "未找到 codex.exe，请核对 Codex 安装路径" if m["role"] == "docs"
+                           else "未找到本机运行时")
+    out = {"ok": True, "ready": all(m["ok"] for m in members), "enabled": cfg.get("enabled", True),
            "docs_sandbox": cfg.get("docs_sandbox", "read-only"), "timeout": cfg.get("timeout", 1800),
            "codex_bin_dir": str(codex_dir or ""), "runner": str(AI_TEAM_RUNNER),
            "bind_stages": bool(cfg.get("bind_stages", True)),
@@ -1614,7 +1615,7 @@ def attempt_metrics(slug: str, native_task_id: str) -> dict[str, Any]:
         return {"elapsed_seconds": 0, "run_count": 0}
 
 
-def flow_info(slug: str, root_id: str) -> dict[str, Any]:
+def flow_info(slug: str, root_id: str, include_checks: bool = False) -> dict[str, Any]:
     with wb_connect() as c:
         card = c.execute("SELECT * FROM flow_cards WHERE board_slug=? AND root_task_id=?",
                          (slug, root_id)).fetchone()
@@ -1636,6 +1637,9 @@ def flow_info(slug: str, root_id: str) -> dict[str, Any]:
     d["artifact_dir"] = str(stage_project_dir(slug, d["module"], d["issue_key"]))
     for a in attempts:
         a.update(attempt_metrics(slug, a["native_task_id"]))
+    if not include_checks:
+        for attempt in attempts:
+            attempt.pop("checks", None)
     d["attempts"] = attempts
     d["events"] = events
     d["total_elapsed_seconds"] = sum(a.get("elapsed_seconds") or 0 for a in attempts)
@@ -1771,7 +1775,7 @@ def serialize_business_card(slug: str, card: dict[str, Any], with_events: bool =
     """把工作台业务卡（含四阶段执行事实）序列化为看板卡片/详情结构。"""
     root_id = card["root_task_id"]
     meta = ensure_issue_meta(slug, root_id, card.get("title") or "")
-    fi = flow_info(slug, root_id)
+    fi = flow_info(slug, root_id, include_checks=with_events)
     wd = project_workdir(slug)
     current_nid = fi.get("current_task_id") or ""
     native_status = "triage"
@@ -1781,7 +1785,7 @@ def serialize_business_card(slug: str, card: dict[str, Any], with_events: bool =
     native_events: list[dict[str, Any]] = []
     started_at = 0
     completed_at = 0
-    if current_nid:
+    if current_nid and not current_nid.startswith(DIRECT_EXEC_PREFIX):
         try:
             with kanban_connect(slug) as c:
                 nr = c.execute("SELECT * FROM tasks WHERE id=?", (current_nid,)).fetchone()
@@ -1803,6 +1807,9 @@ def serialize_business_card(slug: str, card: dict[str, Any], with_events: bool =
                             (current_nid,))]
         except Exception:
             pass
+    if not result and fi["attempts"]:
+        last = fi["attempts"][-1]
+        result = fi.get("blocked_reason") or last.get("error") or last.get("summary") or ""
     column = ("parked" if fi["stage_status"] == "blocked"
               else fi["stage"] if fi["stage"] in STAGE_IDS or fi["stage"] in ("draft", "human", "done")
               else "triage")
@@ -1840,6 +1847,11 @@ def enrich_attempts(task: dict[str, Any]) -> None:
         nid = a["native_task_id"]
         try:
             slug = task["flow"]["board_slug"]
+            if nid.startswith(DIRECT_EXEC_PREFIX):
+                a["attachments"] = stage_artifacts(slug, nid)
+                a["native_status"] = a["decision"] or task["flow"]["stage_status"]
+                a["evidence"] = json.loads(a.get("checks") or "{}")
+                continue
             with kanban_connect(slug) as c:
                 a["attachments"] = [dict(x) for x in c.execute(
                     "SELECT id,filename,size,created_at FROM task_attachments WHERE task_id=? ORDER BY id", (nid,))]
@@ -1904,6 +1916,11 @@ def get_issue_detail(slug: str, task_id: str) -> dict[str, Any]:
 
 
 def read_attachment(slug: str, task_id: str, filename: str) -> tuple[bytes, str]:
+    if task_id.startswith(DIRECT_EXEC_PREFIX):
+        for a in stage_artifacts(slug, task_id):
+            if filename == a["filename"]:
+                return Path(a["path"]).read_bytes(), "text/plain; charset=utf-8"
+        raise FileNotFoundError("本轮附件不存在")
     if not TASK_ID_RE.fullmatch(task_id) or not FILENAME_RE.fullmatch(filename):
         raise ValueError("非法附件路径")
     base = (board_dir(slug) / "attachments" / task_id).resolve()
@@ -2076,14 +2093,19 @@ def stage_artifacts(slug: str, native_task_id: str) -> list[dict[str, Any]]:
     seen: set[str] = set()
     if str(native_task_id).startswith(DIRECT_EXEC_PREFIX):
         with wb_connect() as c:
-            r = c.execute("SELECT root_task_id,module FROM flow_attempts WHERE board_slug=? AND native_task_id=?",
+            r = c.execute("SELECT root_task_id,module,archive,stage FROM flow_attempts WHERE board_slug=? AND native_task_id=?",
                           (slug, native_task_id)).fetchone()
         if r:
-            key = ensure_issue_meta(slug, r["root_task_id"], "")["issue_key"]
-            folder = stage_project_dir(slug, r["module"] or "未分类", key)
+            if r["archive"]:
+                folder = Path(r["archive"])
+            else:
+                key = ensure_issue_meta(slug, r["root_task_id"], "")["issue_key"]
+                folder = stage_project_dir(slug, r["module"] or "未分类", key)
             if folder.is_dir():
                 for f in sorted(folder.iterdir()):
-                    if f.is_file():
+                    if (f.is_file() and not f.is_symlink() and
+                            (f.name == STAGE_BY_ID[r["stage"]]["filename"] or
+                             (r["archive"] and re.fullmatch(r"check-\d+\.log", f.name)))):
                         out.append({"filename": f.name, "path": str(f),
                                     "size": f.stat().st_size, "source": "local"})
         return out
@@ -2102,32 +2124,21 @@ def stage_artifacts(slug: str, native_task_id: str) -> list[dict[str, Any]]:
 
 
 def upstream_artifacts(slug: str, root_id: str, before_stage: str) -> list[dict[str, str]]:
-    """按文件路径去重后的上游交付物。
-
-    直连执行每次运行都会返回归档目录的全部文件，历史轮次累加会把同一批文件
-    列出几十遍（真实卡出现过 36 条重复），既污染界面也让任务单反复要求模型
-    重读整份方案。这里按绝对路径去重，保证每个文件只出现一次。
-    """
+    """每个上游阶段只交接最近通过且未过期的主文件。"""
     order = STAGE_IDS
     idx = order.index(before_stage) if before_stage in order else -1
     out = []
-    seen: set[str] = set()
     with wb_connect() as c:
         rows = c.execute(
             "SELECT * FROM flow_attempts WHERE board_slug=? AND root_task_id=? ORDER BY id",
             (slug, root_id)).fetchall()
-    for r in rows:
-        if r["stage"] not in order or order.index(r["stage"]) >= idx and idx >= 0:
+    latest = {r["stage"]: r for r in rows if r["decision"] == "pass"}
+    for sid in order[:idx] if idx >= 0 else order:
+        if sid not in latest:
             continue
-        if r["decision"] == "stale":
-            continue
-        for a in stage_artifacts(slug, r["native_task_id"]):
-            key = os.path.normcase(os.path.abspath(a["path"]))
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append({"stage": r["stage"], "filename": a["filename"], "path": a["path"],
-                        "size": a["size"]})
+        for a in stage_artifacts(slug, latest[sid]["native_task_id"]):
+            if a["filename"] == STAGE_BY_ID[sid]["filename"]:
+                out.append({"stage": sid, "filename": a["filename"], "path": a["path"], "size": a["size"]})
     return out
 
 
@@ -2169,8 +2180,7 @@ def prompt_upstream(slug: str, root_id: str, stage_id: str, round_no: int,
     """③/④ 只拿最小必要清单；不重复列历史轮次、不把上轮长报告当必读。"""
     if stage_id not in ("review", "verify"):
         return up
-    allow = {"plan.md", "implementation.md", "review.md"} if stage_id == "verify" \
-        else {"plan.md", "implementation.md"}
+    allow = {STAGE_BY_ID[sid]["filename"] for sid in STAGE_IDS[:STAGE_IDS.index(stage_id)]}
     chosen: list[dict[str, str]] = []
     seen: set[str] = set()
     for u in up:
@@ -2395,7 +2405,7 @@ def auto_return_on_verdict(slug: str, card: dict[str, Any], stage_id: str,
     agent = resolve_stage_agent(to_stage, slug)
     now = int(time.time())
     with wb_connect() as c:
-        c.execute("UPDATE flow_cards SET stage=?,stage_status='running',round=?,"
+        c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',round=?,"
                   "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
                   "paused=0,pause_reason='',updated_at=? WHERE board_slug=? AND root_task_id=?",
                   (to_stage, new_round, nid, agent.get("id") or "default", now, slug, root_id))
@@ -2437,6 +2447,22 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
     brief_file = TMP_DIR / f"aiteam-brief-{slug}-{root_id}-{stage_id}-r{round_no}.md"
     ctx = project_context_block(slug, module, root_id, meta["issue_key"])
     up = prompt_upstream(slug, root_id, stage_id, round_no, up)
+    if stage_id in ("review", "verify"):
+        human_items = review_human_items(up)
+        ctx = ctx.split("## 同分组既有记录")[0]
+        snippets = []
+        for item in up:
+            fn = item["filename"]
+            text = Path(item["path"]).read_text(encoding="utf8", errors="replace")
+            if fn in (STAGE_BY_ID["plan"]["filename"], "plan-excerpt.md"):
+                ac = [line[:220] for line in text.splitlines() if re.search(r"AC[-_ ]?\d+|验收标准|主流程", line, re.I)]
+                text = "\n".join(ac) or text
+            elif fn == STAGE_BY_ID["impl"]["filename"] and stage_id == "verify":
+                continue
+            elif fn == STAGE_BY_ID["review"]["filename"]:
+                continue
+            snippets.append(fn + "\n" + text[:(1400 if stage_id == "review" else 2600)])
+        up = []
     model_label = (f"{model}（轻量验收模式，工作台指定）" if (stage_id == "verify" and light_verify)
                    else f"{model}{'（人工显式切换，原主用模型 ' + options[0] + '）' if switched else ''}")
     brief = f"""# 【{project_name}｜{module}｜{meta['issue_key']}】{stage['name']} · 任务单（第 {round_no} 轮）
@@ -2464,7 +2490,15 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
 ## 上游已通过的交付物（请先读取）
 """ + ("\n".join(f"- [{u['stage']}] {u['filename']} -> {u['path']}" for u in up)
         if up else "（无上游产物，本阶段为首环节）")
+    if stage_id == "impl":
+        brief += "\n实施说明开头列出变更文件、自测命令与结果。请勿提交 Git 或改动已有归档。"
+    if stage_id == "plan":
+        brief += "\n开头列出本卡核心验收清单，每行 AC01 等编号、操作与可观察结果，最多 10 条。"
     if stage_id in ("review", "verify"):
+        brief = brief.split("## 本阶段职责")[0] + (
+            "## 本阶段职责\n" + stage["role"] + "\n" + stage["deliverable"] +
+            "\n仅返回报告正文，由平台写入。不要再次读取上游文档、扫描工程或重复执行测试。"
+            "\n## 本卡摘要\n" + "\n".join(snippets))
         brief += ("\n\n## 结论行（工作台会读取并据此自动退回；仅阻塞项会触发退回）\n"
                   "报告开头或结尾必须写一行明确结论，且只写一种：\n"
                   "- 通过：`## 结论：PASS` 或 `| **验收结论** | **通过（PASS）** |`\n"
@@ -2478,7 +2512,7 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
                   "- 问题分级：只有 **P0/P1 且「实施侧本轮能自行修改」** 的才算**阻塞项**；"
                   "需求范围确认、策划拍板、人工实机验证、货币优先级、线上配置等待人工决定的事项归"
                   "「待人工确认」，**不得计为阻塞项**；P2/文档/优化/纯建议归「建议/范围外」。\n"
-                  "- 结论行下方**必须固定写三行汇总**（工作台按数字判断是否退回，未写时退化为任何不通过都退回）：\n"
+                  "- 结论行下方**必须固定写三行汇总**（工作台按数字判断是否退回，缺失时暂停核对）：\n"
                   "  - 阻塞项（P0/P1 且实施可修）: <数字>\n"
                   "  - 待人工确认: <数字>\n"
                   "  - 建议/范围外: <数字>\n"
@@ -2486,16 +2520,15 @@ def build_ai_team_stage_prompt(slug: str, root_id: str, stage_id: str, stage: di
                   "待人工确认项随报告交人工验收；仅当阻塞项 > 0 才会自动退回上游。")
     if stage_id == "review":
         brief += ("\n\n## 轻量评审（控制 token 与输出）\n"
-                  "- 只读上面列出的最小文件清单；不要扫描项目目录，不要重读历史评审/验收报告。\n"
+                  "- 仅在差异摘录不足时定点查看相关函数；未验证风险写入待人工确认。\n"
                   "- 阻塞项最多列 5 条、待人工确认最多列 5 条、建议/范围外最多列 3 条，"
                   "每条一行并写明证据文件；不要复制 `plan.md` 原文或完整测试用例表。")
     elif stage_id == "verify":
         brief += ("\n\n## 轻量验收（控制 token 与输出）\n"
-                  "- 只读上面列出的最小文件清单；平台已完成产物齐备与格式校验，"
+                  "- 仅核对本卡主流程，未实测项必须写入待人工确认，"
                   "不要扫描项目目录，不要重读上轮 `verify-report.md` 全文。\n"
-                  "- 报告不超过 10 行：结论行 + 三行汇总 + 最多 5 条未通过项（每条一行，"
+                  "- 报告不超过 10 行：结论行 + 三行汇总 + 主流程实测证据和未通过项（每条一行，"
                   "写明证据文件或行号）；禁止复述验收标准、测试用例表与上游报告原文。")
-        human_items = review_human_items(up)
         if human_items:
             brief += ("\n\n## ③ 移交人工确认（随验收报告交人工，不得计为阻塞项）\n" + human_items)
     if extra:
@@ -2514,72 +2547,169 @@ def runner_command(role: str, anchor: str, brief_file: Path, out_file: Path,
             f'--model "{model}"')
 
 
-def _execute_local_stage(slug: str, root_id: str, stage_id: str, round_no: int,
-                         nid: str, cmd: str, out_file: Path, model: str,
-                         anchor: str, timeout: int) -> None:
-    """后台直连执行单个阶段；结果与错误写回 workbench.db，不依赖 Hermes worker。"""
-    now = int(time.time())
+def project_checks(slug):
     with wb_connect() as c:
-        c.execute("UPDATE flow_cards SET stage_status='running',updated_at=? "
-                  "WHERE board_slug=? AND root_task_id=? AND current_task_id=?",
-                  (now, slug, root_id, nid))
-    flow_event(slug, root_id, stage_id, "stage_running", f"直连执行 {model}")
-    try:
-        p = subprocess.run(cmd, shell=True, cwd=anchor or None, capture_output=True,
-                           text=True, encoding="utf-8", errors="replace",
-                           timeout=timeout + 120)
-        raw = (p.stdout or "").strip().splitlines()
-        info: dict[str, Any] = {}
-        for line in reversed(raw):
-            if line.strip().startswith("{"):
+        row = c.execute("SELECT settings FROM project_checks WHERE slug=?", (slug,)).fetchone()
+    cfg = json.loads(row[0]) if row else {"git": (Path(project_workdir(slug)) / ".git").exists(),
+                                        "timeout": 300, "strict": False}
+    rules = validation.catalog(DATA_DIR, slug)
+    return {**cfg, "rules": [{"name": r["name"], "stage": r["stage"],
+                             "paths": r.get("paths", [])} for r in rules]}
+
+
+def recover_interrupted():
+    with wb_connect() as c:
+        reason = "服务中断，原执行状态未知。请确认旧进程已停止、核对修改后再重试。"
+        now = int(time.time())
+        for row in c.execute("SELECT board_slug,root_task_id,current_task_id FROM flow_cards "
+                             "WHERE current_task_id LIKE 'local:%' AND stage_status IN ('queued','running')").fetchall():
+            slug, root_id, nid = row
+            c.execute("UPDATE flow_cards SET stage_status='waiting_input',blocked_reason=?,"
+                      "waiting_question=?,updated_at=? WHERE board_slug=? AND root_task_id=?",
+                      (reason, reason, now, slug, root_id))
+            c.execute("UPDATE flow_attempts SET decision='interrupted',error=?,ended_at=? "
+                      "WHERE board_slug=? AND native_task_id=?", (reason, now, slug, nid))
+
+
+def active_attempt(slug, root_id, nid):
+    with wb_connect() as c:
+        return c.execute("SELECT 1 FROM flow_cards WHERE board_slug=? AND root_task_id=? "
+                         "AND current_task_id=? AND stage_status IN ('queued','running')",
+                         (slug, root_id, nid)).fetchone() is not None
+
+
+def last_changes(slug, root_id):
+    with wb_connect() as c:
+        impl = c.execute("SELECT native_task_id FROM flow_attempts WHERE board_slug=? AND "
+                         "root_task_id=? AND stage='impl' AND decision='pass' ORDER BY id DESC LIMIT 1",
+                         (slug, root_id)).fetchone()
+    patch = TMP_DIR / ("changes-" + impl[0].replace(":", "-") + ".json") if impl else None
+    return json.loads(patch.read_text(encoding="utf8")) if patch and patch.is_file() else {}
+
+
+def _execute_local_stage(slug, root_id, stage_id, round_no, nid, cmd, out_file,
+                         model, anchor, timeout, brief_file):
+    root = Path(anchor).resolve()
+    dest = out_file.parent
+    folder = dest.parent.parent
+    evidence = {"calls": 0, "rows": []}
+    # Serialize reads of the working tree with writes in this process.
+    with PROJECT_LOCKS[os.path.normcase(str(root))]:
+        with FLOW_LOCK:
+            if not active_attempt(slug, root_id, nid):
+                with wb_connect() as c:
+                    c.execute("UPDATE flow_attempts SET decision='stale',ended_at=? "
+                              "WHERE board_slug=? AND native_task_id=? AND ended_at IS NULL",
+                              (int(time.time()), slug, nid))
+                return
+            with wb_connect() as c:
+                c.execute("UPDATE flow_cards SET stage_status='running',updated_at=? "
+                          "WHERE board_slug=? AND current_task_id=?", (int(time.time()), slug, nid))
+            flow_event(slug, root_id, stage_id, "stage_running", f"直连执行 {model}")
+        err = ""
+        summary = ""
+        try:
+            baseline = None
+            if stage_id == "impl":
                 try:
-                    info = json.loads(line)
-                    break
-                except Exception:
-                    continue
-        ok = (p.returncode == 0 and bool(info.get("ok"))
-              and out_file.is_file() and out_file.stat().st_size > 0)
-        err = str(info.get("error") or "").strip()
-        if not ok and not err:
-            # 成员 CLI 可能 exit 0 且 stdout 无 JSON，只把原因写在 stderr；优先带回诊断信息
-            err = (str(info.get("stderr_tail") or "").strip()
-                   or (p.stderr or "").strip())[-600:] or f"成员执行失败（exit {p.returncode}）"
-        summary = str(info.get("message") or out_file.name if ok else err)[:600]
-        ended = int(time.time())
-        with wb_connect() as c:
-            c.execute("UPDATE flow_attempts SET decision=?,summary=?,error=?,ended_at=? "
-                      "WHERE board_slug=? AND native_task_id=?",
-                      ("pass" if ok else "fail", summary, "" if ok else err[:1000],
-                       ended, slug, nid))
-            if ok:
-                c.execute("UPDATE flow_cards SET stage_status='done',blocked_reason='',"
-                          "waiting_question='',updated_at=? "
-                          "WHERE board_slug=? AND root_task_id=? AND current_task_id=?",
-                          (ended, slug, root_id, nid))
-            else:
-                c.execute("UPDATE flow_cards SET stage_status='blocked',blocked_reason=?,"
-                          "updated_at=? WHERE board_slug=? AND root_task_id=? AND current_task_id=?",
-                          (err[:1000], ended, slug, root_id, nid))
-        if ok:
-            # 由推进器统一写 stage_passed 并流转下一环节，避免重复事件
-            flow_tick()
-        else:
-            mark_blocked(slug, root_id, stage_id, err[:800])
-    except subprocess.TimeoutExpired:
-        err = f"成员执行超时（>{timeout}s）"
-        ended = int(time.time())
-        with wb_connect() as c:
-            c.execute("UPDATE flow_attempts SET decision='fail',error=?,ended_at=? "
-                      "WHERE board_slug=? AND native_task_id=?", (err, ended, slug, nid))
-        mark_blocked(slug, root_id, stage_id, err)
-    except Exception as e:
-        err = f"直连执行器异常: {type(e).__name__}: {e}"[:1000]
-        ended = int(time.time())
-        with wb_connect() as c:
-            c.execute("UPDATE flow_attempts SET decision='fail',error=?,ended_at=? "
-                      "WHERE board_slug=? AND native_task_id=?", (err, ended, slug, nid))
-        flow_event(slug, root_id, stage_id, "error", err)
-        mark_blocked(slug, root_id, stage_id, err)
+                    baseline = validation.snapshot(root, folder)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    evidence["warning"] = "Git 基线不可用，需人工核对差异"
+            if stage_id in ("review", "verify"):
+                delta = last_changes(slug, root_id)
+                validation.check_version(root, folder, delta)
+                cfg = project_checks(slug)
+                rows = validation.run_checks(root, stage_id, cfg, validation.catalog(DATA_DIR, slug), delta, dest)
+                evidence["rows"] = rows
+                evidence["files"] = len(delta.get("files", []))
+                evidence["manual"] = not any(r["status"] == "pass" and r["name"] != "Git 差异格式" for r in rows)
+                if any(r["status"] == "unavailable" for r in rows):
+                    raise ValueError("必需检查未执行，请检查环境或超时设置：" +
+                                     "、".join(r["name"] for r in rows if r["status"] == "unavailable"))
+                failed = [r for r in rows if r["status"] == "fail"]
+                if failed:
+                    summary = "本地检查失败：" + "、".join(r["name"] for r in failed)
+                    out_file.write_text(validation.report(failed), encoding="utf8")
+                elif evidence["manual"] and cfg["strict"]:
+                    raise ValueError("没有可用的专项或流程测试，请配置本阶段检查后重试")
+                else:
+                    if evidence["manual"]:
+                        evidence["warning"] = "未执行专项或流程测试，必须人工确认"
+                    lines = [f"- {r['name']} {r['status']} {r.get('observed', '')}" for r in rows
+                             if r["status"] not in ("skip", "unknown")]
+                    context = "\n## 平台实测结果\n" + "\n".join(lines)[:1800]
+                    if evidence.get("warning"):
+                        context += "\n" + evidence["warning"]
+                    if stage_id == "review":
+                        context += "\n## 本次差异摘录（可能截断）\n" + (
+                            delta.get("diff") or "未取得差异，按实施摘要标注待核实项，不得推断通过")
+                        if not delta.get("diff"):
+                            evidence["manual"] = True
+                            evidence["warning"] = "无代码差异证据，必须人工复核"
+                    if stage_id == "verify" and not any(r.get("observed") for r in rows):
+                        evidence["manual"] = True
+                        evidence["warning"] = "缺少流程实测输出，必须人工确认"
+                    with brief_file.open("a", encoding="utf8") as f:
+                        f.write(context)
+            if not summary:
+                if not active_attempt(slug, root_id, nid):
+                    raise ValueError("本轮已失效，未派发模型")
+                evidence["calls"] = 1
+                evidence["input_chars"] = len(brief_file.read_text(encoding="utf8"))
+                p = subprocess.run(cmd, shell=True, cwd=root, capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", timeout=timeout + 120)
+                info = {}
+                for line in reversed(p.stdout.splitlines()):
+                    if line.strip().startswith("{"):
+                        try:
+                            info = json.loads(line)
+                            break
+                        except ValueError:
+                            continue
+                if p.returncode or not info.get("ok") or not out_file.is_file() or not out_file.stat().st_size:
+                    raise ValueError(info.get("error") or info.get("stderr_tail") or
+                                     p.stderr[-600:] or f"成员执行失败（exit {p.returncode}）")
+                evidence["output_chars"] = len(out_file.read_text(encoding="utf8", errors="replace"))
+                if stage_id == "impl" and baseline:
+                    try:
+                        delta = validation.changes(root, folder, baseline)
+                        previous = last_changes(slug, root_id)
+                        if previous.get("head") == delta["head"]:
+                            # Recheck modules from earlier iterations even if only one fix changed.
+                            delta["hashes"] = {**previous["hashes"], **delta["hashes"]}
+                            delta["files"] = sorted(delta["hashes"])
+                        evidence["files"] = len(delta["files"])
+                        (TMP_DIR / ("changes-" + nid.replace(":", "-") + ".json")).write_text(
+                            json.dumps(delta, ensure_ascii=False), encoding="utf8")
+                    except (ValueError, OSError, subprocess.SubprocessError) as e:
+                        evidence["warning"] = f"差异提取失败：{e}"[:300]
+                if stage_id in ("review", "verify"):
+                    validation.check_version(root, folder, delta)
+                summary = info.get("message") or out_file.name
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"[:1000]
+        with FLOW_LOCK:
+            current = active_attempt(slug, root_id, nid)
+            if current and not err:
+                try:
+                    latest = folder / (nid.replace(":", "-") + ".tmp")
+                    shutil.copyfile(out_file, latest)
+                    latest.replace(folder / out_file.name)
+                except OSError as exc:
+                    err = str(exc)
+            now = int(time.time())
+            with wb_connect() as c:
+                c.execute("UPDATE flow_attempts SET decision=?,summary=?,error=?,checks=?,ended_at=? "
+                          "WHERE board_slug=? AND native_task_id=?",
+                          ("stale" if not current else "fail" if err else "pending", (err or summary)[:600],
+                           err, json.dumps(evidence, ensure_ascii=False), now, slug, nid))
+                if current and not err:
+                    c.execute("UPDATE flow_cards SET stage_status='done',blocked_reason='',waiting_question='',"
+                              "updated_at=? WHERE board_slug=? AND current_task_id=?", (now, slug, nid))
+            if current and err:
+                mark_blocked(slug, root_id, stage_id, err)
+    if current and not err:
+        flow_tick()
 
 
 def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: int,
@@ -2611,6 +2741,10 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
     local_runtime = bool(runtime.get("kind"))
     cfg = load_ai_team_config()
     direct = bool(local_runtime and cfg.get("enabled", True))
+    if stage_id == "verify":
+        why = verify_preflight(slug, root_id, card)
+        if why:
+            raise ValueError(why)
     if direct:
         role = str(runtime.get("role") or bound_role_for_stage(stage_id, slug))
         verify_mode = str(load_flow_policy().get("verify_mode") or "light")
@@ -2624,27 +2758,30 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
             slug, root_id, stage_id, stage, agent, card_title, card_body,
             meta, wd, up, idx, round_no, extra or "", model_override=eff_override,
             module=module, light_verify=light_verify)
+        nid = DIRECT_EXEC_PREFIX + uuid.uuid4().hex[:12]
+        archive = out_dir / ".runs" / nid.split(":")[1]
+        archive.mkdir(parents=True, exist_ok=False)
+        out_file = archive / out_file.name
+        unique_brief = TMP_DIR / (brief_file.stem + "-" + archive.name + ".md")
+        brief = brief.replace(str(out_dir) + "\n所有交付文件", str(archive) + "\n所有交付文件")
+        unique_brief.write_text(brief, encoding="utf8")
+        brief_file = unique_brief
         model = eff_override or role_model_options(role)[0]
         provider = ""
-        anchor = wd or str(out_file.parent.parent.parent)
+        anchor = wd or str(out_dir.parent.parent)
         cmd = runner_command(role, anchor, brief_file, out_file, cfg, model)
-        nid = DIRECT_EXEC_PREFIX + uuid.uuid4().hex[:12]
         with wb_connect() as c:
-            c.execute(
-                "INSERT OR IGNORE INTO flow_attempts(board_slug,root_task_id,stage,round,native_task_id,"
-                "agent,model,provider,module,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (slug, root_id, stage_id, round_no, nid, agent.get("id") or profile_name,
-                 model, provider, module, int(time.time())),
-            )
-        with wb_connect() as c:
-            c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',current_task_id=?,"
+            c.execute("INSERT INTO flow_attempts(board_slug,root_task_id,stage,round,native_task_id,"
+                      "agent,model,provider,module,created_at,archive) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                      (slug, root_id, stage_id, round_no, nid, agent.get("id") or profile_name,
+                       model, provider, module, int(time.time()), str(archive)))
+            c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',current_task_id=?,round=?,"
                       "current_agent=?,updated_at=? WHERE board_slug=? AND root_task_id=?",
-                      (stage_id, nid, agent.get("id") or profile_name, int(time.time()),
-                       slug, root_id))
+                      (stage_id, nid, round_no, agent.get("id") or profile_name, int(time.time()), slug, root_id))
         flow_event(slug, root_id, stage_id, "stage_dispatched",
                    f"直连派发 {runtime.get('tool') or agent.get('display_name')} · {model}")
         stage_executor(stage_id).submit(_execute_local_stage, slug, root_id, stage_id, round_no,
-                                        nid, cmd, out_file, model, anchor, int(cfg.get("timeout") or 1800))
+                                        nid, cmd, out_file, model, anchor, int(cfg.get("timeout") or 1800), brief_file)
         return nid
     # 高级回退通道：关闭 ai-team 绑定时才创建 Hermes 原生任务（需要 Hermes Profile 模型）
     role_text = agent.get("role") or stage["role"]
@@ -2716,6 +2853,9 @@ def create_stage_task(slug: str, card: dict[str, Any], stage_id: str, round_no: 
             (slug, root_id, stage_id, round_no, nid, agent.get("id") or profile_name,
              model, provider, module, int(time.time())),
         )
+        c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',current_task_id=?,round=?,"
+                  "current_agent=?,updated_at=? WHERE board_slug=? AND root_task_id=?",
+                  (stage_id, nid, round_no, profile_name, int(time.time()), slug, root_id))
     return nid
 
 
@@ -2778,15 +2918,26 @@ def verify_preflight(slug: str, root_id: str, card: dict[str, Any]) -> str:
     meta = ensure_issue_meta(slug, root_id, card.get("title") or "")
     module = safe_dirname(card.get("module") or meta.get("module") or "未分类")
     folder = stage_project_dir(slug, module, meta["issue_key"])
-    missing = [f for f in ("implementation.md", "review.md")
-               if not (folder / f).is_file() or (folder / f).stat().st_size == 0]
+    files = {a["stage"]: Path(a["path"]) for a in upstream_artifacts(slug, root_id, "verify")}
+    if not files:
+        with wb_connect() as c:
+            if c.execute("SELECT 1 FROM flow_attempts WHERE board_slug=? AND root_task_id=? LIMIT 1",
+                         (slug, root_id)).fetchone():
+                return "缺少已通过的实施与工程验证记录，请退回实施"
+        files = {sid: folder / STAGE_BY_ID[sid]["filename"] for sid in ("impl", "review")}
+    missing = [STAGE_BY_ID[sid]["filename"] for sid in ("impl", "review")
+               if sid not in files or not files[sid].is_file() or not files[sid].stat().st_size]
     if missing:
         return "④ 验收前置校验未通过：" + "、".join(missing) + " 缺失或为空，不启动 AI 验收"
     try:
-        text = (folder / "review.md").read_text(encoding="utf-8", errors="replace")
+        text = files["review"].read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "④ 验收前置校验未通过：无法读取 review.md"
-    if verdict_from_report(text).get("verdict") == "unknown":
+    result = verdict_from_report(text)
+    if result.get("blocking") or (result["verdict"] == "reject" and
+                                 (result.get("blocking") != 0 or load_flow_policy()["review_mode"] == "strict")):
+        return "工程验证仍有阻塞项，请退回实施"
+    if result["verdict"] == "unknown":
         return "④ 验收前置校验未通过：③ 的 review.md 缺少可解析的结论行/三行汇总"
     return ""
 
@@ -2808,9 +2959,29 @@ def advance_stage(slug: str, card: sqlite3.Row, native_status_row: sqlite3.Row) 
         return
     summary = (native_status_row["result"] or "").strip()
     with wb_connect() as c:
-        ar = c.execute("SELECT created_at FROM flow_attempts WHERE board_slug=? AND native_task_id=?",
+        ar = c.execute("SELECT created_at,checks,archive FROM flow_attempts WHERE board_slug=? AND native_task_id=?",
                        (slug, card["current_task_id"])).fetchone()
     verdict = stage_report_verdict(stage_id, atts, int(ar["created_at"]) if ar else 0)
+    if stage_id in ("review", "verify"):
+        local = json.loads(ar["checks"] or "{}") if ar else {}
+        if (verdict["verdict"] == "unknown" or
+                (verdict["verdict"] == "pass" and verdict.get("blocking")) or
+                (verdict["verdict"] == "reject" and verdict.get("pass_lines")) or
+                (ar and ar["archive"] and any(verdict.get(k) is None for k in ("blocking", "human", "suggest")))):
+            reason = verdict.get("reason") or "结论与阻塞项矛盾、缺失或汇总不全，未判通过，请核对报告后重试"
+            with wb_connect() as c:
+                c.execute("UPDATE flow_attempts SET decision='invalid',error=? WHERE board_slug=? AND native_task_id=?",
+                          (reason, slug, card["current_task_id"]))
+            mark_blocked(slug, card["root_task_id"], stage_id, reason)
+            return
+        local["manual"] = bool(local.get("manual", True) or verdict.get("human") or verdict["verdict"] == "reject")
+        if local["manual"] and not local.get("warning"):
+            local["warning"] = "包含待人工确认项，请查阅本轮报告"
+        with wb_connect() as c:
+            c.execute("UPDATE flow_attempts SET checks=? WHERE board_slug=? AND native_task_id=?",
+                      (json.dumps(local, ensure_ascii=False), slug, card["current_task_id"]))
+        if verdict.get("path"):
+            summary = Path(verdict["path"]).read_text(encoding="utf8", errors="replace")[:600]
     if verdict["verdict"] == "reject":
         policy = load_flow_policy()
         mode = str(policy.get("review_mode") or "blocking_only")
@@ -2827,6 +2998,7 @@ def advance_stage(slug: str, card: sqlite3.Row, native_status_row: sqlite3.Row) 
             flow_event(slug, card["root_task_id"], stage_id, "verdict_conditional_pass", note)
             summary = (summary + "｜" + note).strip("｜")
         else:
+            verdict["evidence"] = [summary[:600]] if verdict.get("path") else verdict.get("evidence")
             evidence = "；".join(verdict.get("evidence") or [])[:600]
             with wb_connect() as c:
                 c.execute("UPDATE flow_attempts SET decision='rejected',summary=?,ended_at=? "
@@ -2841,7 +3013,7 @@ def advance_stage(slug: str, card: sqlite3.Row, native_status_row: sqlite3.Row) 
                 with wb_connect() as c:
                     c.execute("UPDATE flow_cards SET stage_status='waiting_input',blocked_reason=?,"
                               "waiting_question=?,updated_at=? WHERE board_slug=? AND root_task_id=? "
-                              "AND current_task_id=? AND stage_status='done'",
+                              "AND current_task_id=?",
                               (msg[:1000], (msg + "\n请查看交付物结论后点「↩ 退回重做」。")[:1500],
                                int(time.time()), slug, card["root_task_id"], card["current_task_id"]))
             return
@@ -2854,7 +3026,12 @@ def advance_stage(slug: str, card: sqlite3.Row, native_status_row: sqlite3.Row) 
     idx = STAGE_IDS.index(stage_id)
     if idx >= len(STAGE_IDS) - 1:
         now = int(time.time())
-        auto = load_flow_policy().get("auto_complete") == "after_verify"
+        with wb_connect() as c:
+            latest = {r["stage"]: json.loads(r["checks"] or "{}") for r in c.execute(
+                "SELECT stage,checks FROM flow_attempts WHERE board_slug=? AND root_task_id=? "
+                "AND stage IN ('review','verify') AND decision='pass' ORDER BY id", (slug, card["root_task_id"]))}
+        auto = (load_flow_policy().get("auto_complete") == "after_verify" and
+                all(latest.get(sid, {}).get("manual", True) is False for sid in ("review", "verify")))
         if auto:
             with wb_connect() as c:
                 c.execute("UPDATE flow_cards SET stage='done',stage_status='done',"
@@ -2978,7 +3155,8 @@ def flow_engine_loop() -> None:
         try:
             flow_tick()
         except Exception:
-            pass
+            import traceback
+            traceback.print_exc()
         time.sleep(4)
 
 
@@ -3049,7 +3227,11 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.unquote(parsed.path)
         try:
             data = self.body_json()
-            self.api_post(path, data)
+            if "/flow/" in path or path.endswith("/issues"):
+                with FLOW_LOCK:
+                    self.api_post(path, data)
+            else:
+                self.api_post(path, data)
         except FileNotFoundError as e:
             self.error(404, str(e))
         except ValueError as e:
@@ -3094,7 +3276,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"ok": True, "modules": load_modules()})
             return
         if path == "/api/ai-team/status":
-            self.json({"ok": True, **ai_team_status(deep=bool(query.get("deep")))})
+            self.json(ai_team_status(deep=bool(query.get("deep"))))
             return
         if path == "/api/agents":
             board = (query.get("board") or [""])[0].strip()
@@ -3197,6 +3379,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise FileNotFoundError("项目不存在: " + slug)
                 self.json({"ok": True, "board": b, "scope": project_scope(slug),
                            "policy": load_flow_policy(), "templates": load_flow_templates()})
+                return
+            if len(parts) == 4 and parts[3] == "checks":
+                self.json({"ok": True, "checks": project_checks(slug)})
                 return
             if len(parts) == 4 and parts[3] == "issues":
                 self.json({"ok": True, "issues": list_issues(slug), "columns": COLUMNS})
@@ -3463,7 +3648,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"ok": True, "status": ai_team_status()})
             return
         if parts == ["api", "ai-team", "check"]:
-            self.json({"ok": True, **ai_team_status(deep=True)})
+            self.json(ai_team_status(deep=True))
             return
         if parts == ["api", "flow-policy"]:
             self.json({"ok": True, "policy": save_flow_policy(data)})
@@ -3484,6 +3669,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         slug = parts[2]
         board_dir(slug)
+        if len(parts) == 4 and parts[3] == "checks":
+            cfg = {"git": bool(data.get("git")), "strict": bool(data.get("strict")),
+                   "timeout": min(3600, max(1, int(data.get("timeout", 300))))}
+            with wb_connect() as c:
+                c.execute("INSERT OR REPLACE INTO project_checks VALUES(?,?)", (slug, json.dumps(cfg)))
+            self.json({"ok": True, "checks": project_checks(slug)})
+            return
         if len(parts) == 4 and parts[3] == "scope":
             sc = str(data.get("scope") or "both").strip()
             if sc not in SCOPE_OPTIONS:
@@ -3510,6 +3702,8 @@ class Handler(BaseHTTPRequestHandler):
             if not card:
                 raise ValueError("此卡未纳入四环节流程")
             now = int(time.time())
+            if action in ("return", "retry") and card["stage_status"] not in ("blocked", "waiting_input", "waiting_human"):
+                raise ValueError("当前状态不允许退回或重试")
             if action == "pause":
                 reason = str(data.get("reason") or "").strip() or "人工暂停"
                 with wb_connect() as c:
@@ -3622,6 +3816,8 @@ class Handler(BaseHTTPRequestHandler):
                 round_guard(card, new_round, bool(data.get("force")))
                 if action == "return":
                     to_stage = str(data.get("to_stage") or "plan").strip()
+                    if card["stage"] in STAGE_IDS and to_stage in STAGE_IDS and STAGE_IDS.index(to_stage) >= STAGE_IDS.index(card["stage"]):
+                        raise ValueError("只能退回更早的阶段")
                     if to_stage not in STAGE_IDS:
                         raise ValueError("退回目标阶段不合法")
                     reason = str(data.get("reason") or "").strip() or "人工验收退回"
@@ -3635,7 +3831,7 @@ class Handler(BaseHTTPRequestHandler):
                     nid = create_stage_task(slug, dict(card), to_stage, new_round, extra=reason)
                     agent = resolve_stage_agent(to_stage, slug)
                     with wb_connect() as c:
-                        c.execute("UPDATE flow_cards SET stage=?,stage_status='running',round=?,"
+                        c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',round=?,"
                                   "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
                                   "paused=0,pause_reason='',updated_at=? "
                                   "WHERE board_slug=? AND root_task_id=?",
@@ -3656,9 +3852,7 @@ class Handler(BaseHTTPRequestHandler):
                                             extra=card["blocked_reason"] or "重试当前阶段")
                     agent = resolve_stage_agent(stage_id, slug)
                     with wb_connect() as c:
-                        # create_stage_task 已提交直连执行器，成员实际在跑；写 running 而不是 queued，
-                        # 避免执行器抢先写 running 后被这里回退、界面长时间显示「排队中」。
-                        c.execute("UPDATE flow_cards SET stage=?,stage_status='running',round=?,"
+                        c.execute("UPDATE flow_cards SET stage=?,stage_status='queued',round=?,"
                                   "current_task_id=?,current_agent=?,blocked_reason='',waiting_question='',"
                                   "paused=0,pause_reason='',updated_at=? "
                                   "WHERE board_slug=? AND root_task_id=?",
@@ -3891,8 +4085,9 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     init_wb_db()
     apply_flow_templates()
-    threading.Thread(target=flow_engine_loop, daemon=True, name="flow-engine").start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
+    recover_interrupted()
+    threading.Thread(target=flow_engine_loop, daemon=True, name="flow-engine").start()
     (DATA_DIR / "server.pid").write_text(str(os.getpid()), encoding="utf-8")
 
     # 本机 Agent/技能/MCP 扫描很慢，放到后台预热，服务本身立刻可访问

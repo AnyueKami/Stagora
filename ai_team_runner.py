@@ -13,6 +13,7 @@ Hermes 只作为看板/项目工具；本脚本不替代失败成员，也不改
 from __future__ import annotations
 
 import argparse
+from runtime_locator import codex_directory
 import json
 import os
 from pathlib import Path
@@ -44,40 +45,12 @@ ROLE_FILE = {
 
 
 def find_codex_bin_dir() -> Path | None:
-    """定位 Codex CLI 目录：配置优先，其次解析 WindowsApps 别名，最后尝试 glob。"""
     try:
         cfg = json.loads(AI_TEAM_JSON.read_text(encoding="utf-8"))
-        raw = str(cfg.get("codex_bin_dir") or "").strip()
-        if raw and (Path(raw) / "codex.exe").is_file():
-            return Path(raw)
-    except Exception:
-        pass
-    # Git Bash 的 readlink 能解析 WindowsApps 的 AppExecutionAlias（Python/PowerShell 常读不到 Target）
-    readlink = Path("C:/Program Files/Git/usr/bin/readlink.exe")
-    alias_root = LOCAL / "Microsoft" / "WindowsApps"
-    if readlink.is_file():
-        for folder in sorted(alias_root.glob("OpenAI.Codex_*")):
-            for link in folder.glob("*.exe"):
-                try:
-                    p = subprocess.run([str(readlink), str(link)], capture_output=True,
-                                       text=True, encoding="utf-8", errors="replace", timeout=10)
-                    target = p.stdout.strip()
-                    if "OpenAI.Codex_" not in target or "WindowsApps" not in target:
-                        continue
-                    parts = Path(target).parts
-                    for i, part in enumerate(parts):
-                        if part.lower().startswith("openai.codex_"):
-                            cand = Path(*parts[:i + 1]) / "app" / "resources" / "codex.exe"
-                            if cand.is_file():
-                                return cand.parent
-                except Exception:
-                    continue
-    try:
-        for exe in Path("C:/Program Files/WindowsApps").glob("OpenAI.Codex_*/app/resources/codex.exe"):
-            return exe.parent
-    except Exception:
-        pass
-    return None
+        raw = cfg.get("codex_bin_dir", "")
+    except (OSError, ValueError, AttributeError):
+        raw = ""
+    return codex_directory(raw)
 
 
 def workbuddy_env_overrides() -> dict[str, str]:
@@ -99,6 +72,10 @@ def workbuddy_env_overrides() -> dict[str, str]:
 
 def build_env(sandbox: str, timeout: int) -> dict[str, str]:
     env = os.environ.copy()
+    # 从桌面端会话启动时，环境里可能带着桌面端 CLI 的“强制无界面/精简包”开关；
+    # 独立安装的完整版 CLI（带 TUI/-p）不需要它们，留着会干扰。只清这两个，其余保持继承。
+    for k in ("CODEBUDDY_FORCE_HEADLESS_BUNDLE", "CODEBUDDY_FORCE_LITE_WB_BUNDLE"):
+        env.pop(k, None)
     env["AI_TEAM_DOCS_SANDBOX"] = sandbox
     env["AI_TEAM_TIMEOUT"] = str(timeout)
     env["PYTHONIOENCODING"] = "utf-8"
@@ -219,7 +196,8 @@ def looks_failed(role: str, text: str) -> tuple[bool, str]:
             return True, "成员前置检查失败: " + marker
     # 额度/限流错误通常是短错误文本；交付文档正文里也可能出现「额度」「余额不足」
     # （例如游戏货币/道具需求的验收用例），长文档不能因正文关键词被判为模型故障。
-    is_deliverable = len(s) > 600 and ("#" in s or "|" in s)
+    is_deliverable = ((len(s) > 600 and ("#" in s or "|" in s))
+                      or ("结论" in s and "阻塞项" in s and "待人工确认" in s))
     quota_scope = low if not is_deliverable else "\n".join(
         ln for ln in low.splitlines()
         if ln.strip().startswith(("error", "错误", "失败", "http 4", "http 5",

@@ -58,7 +58,10 @@
 
   async function api(path, opts = {}) {
     const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
-    const data = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
+    const data = await r.json().catch(() => ({ ok: false, error: `服务返回的内容不是有效 JSON（HTTP ${r.status}）` }));
+    // Older servers expose member readiness as the response's ok flag.
+    if (r.ok && ["/api/ai-team/status", "/api/ai-team/check"].includes(path) && Array.isArray(data?.members) && !data.error)
+      return { ...data, ok: true, ready: data.ready ?? data.members.every(m => m.ok) };
     if (!r.ok || data.ok === false) throw new Error(data.error || `HTTP ${r.status}`);
     return data;
   }
@@ -112,7 +115,7 @@
     $("#issue-count").textContent = `${d.issues.length} 个任务`;
     $("#last-updated").textContent = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
     renderBoard();
-    renderOverview();
+    if (!silent || state.tab === "overview") renderOverview();
     renderVerify();
     if (state.selectedId) {
       const exists = state.issues.some((x) => x.id === state.selectedId);
@@ -314,8 +317,8 @@
       { id: "triage", name: "待定", hint: "一句话建卡", kind: "draft" },
       { id: "plan", name: "① 策划方案", kind: "stage" },
       { id: "impl", name: "② 实施开发", kind: "stage" },
-      { id: "review", name: "③ 代码评审", kind: "stage" },
-      { id: "verify", name: "④ 验收测试", kind: "stage" },
+      { id: "review", name: "③ 工程验证", kind: "stage" },
+      { id: "verify", name: "④ 功能验收", kind: "stage" },
       { id: "human", name: "人工验收", kind: "human" },
       { id: "done", name: "完成", kind: "done" },
       { id: "parked", name: "暂不处理", kind: "parked" },
@@ -446,7 +449,49 @@
   }
 
   // ---------- 渲染：概览 ----------
+  async function renderChecks(slug) {
+    const box = $("#project-checks");
+    if (!box || !slug) return;
+    const url = "/api/boards/" + encodeURIComponent(slug) + "/checks";
+    try {
+      const { checks: cfg } = await api(url);
+      if (!box.isConnected || slug !== state.slug) return;
+      box.innerHTML = `
+        <h3>③ 工程验证与 ④ 功能验收</h3>
+        <p class="field-note">本机直连执行。先跑项目检查，失败时直接交回错误证据。未配置流程测试时，实机操作交给人工确认。</p>
+        <label class="radio-row"><input id="check-git" type="checkbox" ${cfg.git ? "checked" : ""}> ③ 检查 Git 差异格式（本卡改过的已跟踪文件）</label>
+        <label class="radio-row"><input id="check-strict" type="checkbox" ${cfg.strict ? "checked" : ""}> 缺少适用的专项或流程测试时暂停，等待补齐</label>
+        <div class="form-row"><label>每项超时（秒）</label><input class="input" id="check-timeout" type="number" min="1" max="3600" value="${Number(cfg.timeout)}"></div>
+        ${cfg.rules.map(r => `<div class="list-row"><b>${r.stage === "review" ? "③" : "④"} ${esc(r.name)}</b> <span class="muted">${esc(r.paths.join(", ") || "始终运行")}</span></div>`).join("")}
+        <p class="field-note">本机检查清单 <code>data/checks/${esc(slug)}.json</code> · 参见 docs/工程验证.md</p>
+        <button type="button" class="btn btn-primary" id="check-save">保存验证设置</button>`;
+      box.oninput = () => { box.dataset.edited = "1"; };
+      $("#check-save").onclick = async () => {
+        try {
+          await api(url, {method:"POST", body:JSON.stringify({git:$("#check-git").checked,
+            strict:$("#check-strict").checked, timeout:Number($("#check-timeout").value)})});
+          delete box.dataset.edited;
+          toast("项目验证设置已保存");
+          renderChecks(slug);
+        } catch (e) { toast(e.message, true); }
+      };
+    } catch (e) { box.textContent = "读取验证配置失败 · " + e.message; }
+  }
+
+  function checkResults(a) {
+    const e = a.evidence;
+    if (!e || !Array.isArray(e.rows)) return "";
+    const labels = { pass:"通过", fail:"失败", unavailable:"未执行", unknown:"缺少差异", skip:"不适用" };
+    return `<div class="muted">模型派发 ${Number(e.calls)} 次 · 任务单 ${Number(e.input_chars || 0)} 字符 · 输出 ${Number(e.output_chars || 0)} 字符${e.files != null ? " · 变更文件 " + Number(e.files) : ""}</div>
+      ${e.warning ? `<p class="tag tag-orange">${esc(e.warning)}</p>` : ""}
+      ${e.rows.map(r => `<div class="list-row"><span class="tag ${r.status === "pass" ? "tag-green" : r.status === "skip" ? "" : "tag-red"}">${esc(labels[r.status] || r.status)}</span>
+        ${esc(r.name)} <span class="muted">${r.code != null ? "exit " + Number(r.code) : ""} ${r.seconds != null ? Number(r.seconds) + "s" : ""}</span>
+        ${r.detail ? `<details><summary>错误摘要</summary><pre style="white-space:pre-wrap">${esc(r.detail)}</pre></details>` : ""}</div>`).join("")}`;
+  }
+
   function renderOverview() {
+    const checksPanel = $("#project-checks");
+    if (checksPanel?.dataset.slug === state.slug && (checksPanel.contains(document.activeElement) || checksPanel.dataset.edited)) return;
     const xs = state.issues;
     const count = (col) => xs.filter((x) => x.column === col).length;
     const atts = xs.reduce((n, x) => n + x.attachments.length, 0);
@@ -496,6 +541,9 @@
         </div>
       </div>
       <div class="panel" style="margin-top:14px">
+        <div id="project-checks" data-slug="${esc(state.slug)}"></div>
+      </div>
+      <div class="panel" style="margin-top:14px">
         <h3>🗂 分组归档记录（所有 Agent 通用）</h3>
         <div id="activity-box" class="muted">加载中…</div>
       </div>
@@ -511,6 +559,7 @@
       </div>`;
 
     $$("#overview [data-open]").forEach((el) => el.addEventListener("click", () => loadDetail(el.dataset.open)));
+    renderChecks(state.slug);
     const scSave = $("#sc-save");
     if (scSave) scSave.addEventListener("click", async () => {
       try {
@@ -585,7 +634,7 @@
       <div class="agent-section">
         <div class="agent-section-head"><h2>⚙️ 流程控制策略</h2><span class="muted">影响暂停、返工与自动完成</span></div>
         <div class="form-grid">
-          <div class="form-row"><label for="fp-auto">④ 验收测试通过后的行为</label>
+          <div class="form-row"><label for="fp-auto">④ 功能验收通过后的行为</label>
             <select id="fp-auto" class="select">
               <option value="manual"${p.auto_complete === "manual" ? " selected" : ""}>停在「人工验收」，由我点通过（默认）</option>
               <option value="after_verify"${p.auto_complete === "after_verify" ? " selected" : ""}>自动完成（仍保留完整交付物与事件追溯）</option>
@@ -607,7 +656,7 @@
           <div class="form-row"><label for="fp-max-returns">单卡自动退回次数上限（0=不限）</label>
             <input id="fp-max-returns" class="input" type="number" min="0" max="20" value="${esc(p.max_auto_returns ?? 2)}" />
             <div class="field-note">达到上限、或本轮阻塞项没有比上轮减少（疑似无进展/范围扩张）时，自动转人工处理，避免在 ②↔③ 之间空转。</div></div>
-          <div class="form-row"><label for="fp-verify-mode">④ 验收测试模式（省额度）</label>
+          <div class="form-row"><label for="fp-verify-mode">④ 功能验收模式（省额度）</label>
             <select id="fp-verify-mode" class="select">
               <option value="light"${p.verify_mode !== "full" && p.verify_mode !== "skip" ? " selected" : ""}>轻量抽检（默认）：平台先做 0-token 校验，③ 结论移交人工，模型只读最小清单并限 10 行报告</option>
               <option value="full"${p.verify_mode === "full" ? " selected" : ""}>沿用主用模型：仍去重与限长，但不降级模型</option>
@@ -618,9 +667,9 @@
             <select id="fp-return-stage" class="select">
               <option value="plan"${p.auto_return_stage === "plan" ? " selected" : ""}>① 策划方案</option>
               <option value="impl"${p.auto_return_stage === "impl" || !p.auto_return_stage ? " selected" : ""}>② 实施开发（默认）</option>
-              <option value="review"${p.auto_return_stage === "review" ? " selected" : ""}>③ 代码评审</option>
+              <option value="review"${p.auto_return_stage === "review" ? " selected" : ""}>③ 工程验证</option>
             </select>
-            <div class="field-note">仅对 ③ 代码评审 / ④ 验收测试生效；目标必须早于触发判定的环节，否则交还人工。</div></div>
+            <div class="field-note">仅对 ③ 工程验证 / ④ 功能验收生效；目标必须早于触发判定的环节，否则交还人工。</div></div>
         </div>
         <div class="agent-section-actions"><button class="btn btn-primary" id="fp-save" type="button">保存流程策略</button></div>
       </div>
@@ -783,6 +832,13 @@
           <div class="callout-title">当前结论与下一步</div>
           <div class="callout-text">${esc(x.result || "尚无执行结论")}\n\n下一步：${esc(nextHint)}</div>
         </div>
+        ${f.stage === "human" ? ["review", "verify"].map(id => {
+          const last = (f.attempts || []).filter(a => a.stage === id && a.decision === "pass").pop();
+          if (!last?.evidence?.manual) return "";
+          return `<div class="callout scope-warn" style="margin-top:10px"><b>${esc(stageName(id))} · 待人工确认</b>
+            <div class="body-text">${esc(last.evidence.warning)}
+${esc(last.summary || "")}</div></div>`;
+        }).join("") : ""}
         ${board?.scope ? `<div class="callout" style="margin-top:10px"><div class="callout-text">🧭 项目修改范围：<b>${esc(board.scope.label)}</b>${board.scope.note ? " · " + esc(board.scope.note) : ""}</div></div>` : ""}
         ${isFlow && f.current_model ? `<div class="callout${f.quota_hint ? " scope-warn" : ""}" style="margin-top:10px"><div class="callout-text">🤖 本轮成员模型：<b>${esc(f.current_model)}</b>${f.model_switchable && f.model_options?.length > 1 ? ` · 备用：${esc(f.model_options.slice(1).join("、"))}` : ""}${f.quota_hint ? ` · ⚠ 疑似额度/限流，${f.model_switchable && f.model_options?.length > 1 ? "可用「🔄 切换模型重试」" : "请先在「Agent 与阶段 → 成员模型方案」登记备用模型"}` : ""}</div></div>` : ""}
         <div class="field-note" style="margin-top:10px">⏱ ${esc(scale)}${over ? " · ⚠ 有阶段已超过预期耗时，可考虑暂停/提问或重试" : ""} · 轮次上限 ${esc(f.policy?.max_rounds || 3)}</div>
@@ -816,6 +872,7 @@
           const cur = list.slice().reverse()[0];
           const stTag = !cur ? ["tag", "未开始"] : cur.decision === "pass" ? ["tag tag-green", "已通过"]
             : cur.decision === "rejected" ? ["tag tag-red", "结论不通过"]
+            : ["invalid","fail","interrupted"].includes(cur.decision) ? ["tag tag-red", "需处理"]
             : cur.decision === "stale" ? ["tag", "已过期"] : ["tag tag-purple", cur.native_status || "执行中"];
           return `<div class="stage-detail-card">
             <div class="stage-detail-head">
@@ -825,11 +882,15 @@
             </div>
             <div class="muted" style="font-size:11px;margin:4px 0 8px">指派 Agent：${esc(agentLabel((state.agentData?.stage_agents || {})[s.id]))}${cur ? ` · 实际执行：${esc(agentLabel(cur.agent))} · 第 ${cur.round} 轮 · 原生 ${esc(cur.native_task_id)}` : ""}</div>
             ${cur ? `<div class="stage-detail-body">
+              ${checkResults(cur)}
+              ${cur.error ? `<div class="body-text">${esc(cur.error)}</div>` : ""}
               ${cur.summary ? `<div style="margin-bottom:6px">结论：${esc(cur.summary.slice(0, 260))}</div>` : ""}
               ${(cur.attachments || []).length ? `<div class="stage-files">${cur.attachments.map((a) => `
                 <span class="file-chip">📄 <span class="link" data-stage-file="${esc(cur.native_task_id)}/${esc(a.filename)}">${esc(a.filename)}</span> <span class="muted">${fmtSize(a.size)}</span></span>`).join("")}</div>` : `<span class="muted" style="font-size:11px">尚无交付物</span>`}
             </div>` : ""}
-            ${list.length > 1 ? `<div class="field-note">历史轮次：${list.map((a) => `第${a.round}轮 ${esc(a.native_task_id)} (${esc(a.decision || a.native_status || "进行中")})`).join(" · ")}</div>` : ""}
+            ${list.length > 1 ? `<details class="field-note"><summary>历史执行（${list.length - 1}）</summary>${list.slice(0,-1).reverse().map(a =>
+              `<div>第 ${Number(a.round)} 轮 · ${esc(a.decision || a.native_status)} ${a.archive ? (a.attachments || []).map(file =>
+                `<span class="link" data-stage-file="${esc(a.native_task_id)}/${esc(file.filename)}">${esc(file.filename)}</span>`).join(" · ") : "旧记录无独立快照"}</div>`).join("")}</details>` : ""}
           </div>`;
         }).join("")}
         ${(f.events || []).length ? `<div class="section-title">流程审计</div>
@@ -885,6 +946,8 @@
       actions.push(`<button class="btn btn-primary" id="btn-flow-approve" type="button">✓ 人工通过</button>`);
       actions.push(`<button class="btn btn-subtle" id="btn-flow-return" type="button">↩ 退回重做</button>`);
     }
+    if (isFlow && ["impl","review","verify"].includes(f.stage) && ["waiting_input","blocked"].includes(f.stage_status))
+      actions.push(`<button class="btn btn-subtle" id="btn-flow-return" type="button">↩ 退回重做</button>`);
     if (isFlow && (f.stage_status === "blocked" || f.stage_status === "waiting_input")) actions.push(`<button class="btn btn-primary" id="btn-flow-retry" type="button">↻ 重试当前阶段</button>`);
     if (isFlow && f.stage !== "draft" && f.stage !== "done") {
       actions.push(f.paused
@@ -1021,7 +1084,7 @@
       <h2>退回重做 · ${esc(x.issue_key)}</h2>
       <p class="muted" style="margin-top:-8px">选择要回到的环节，填写退回意见。下游环节结果会标为过期并重新验证，历史记录保留。</p>
       <div class="form-row"><label for="rt-stage">退回目标环节</label>
-        <select id="rt-stage" class="select">${stages().map((s, i) => `<option value="${esc(s.id)}"${i === 0 ? " selected" : ""}>${esc(s.name)} · ${esc(s.hint)}</option>`).join("")}</select></div>
+        <select id="rt-stage" class="select">${stages().filter((s,i) => x.flow.stage === "human" || i < stages().findIndex(v => v.id === x.flow.stage)).map((s, i) => `<option value="${esc(s.id)}"${i === 0 ? " selected" : ""}>${esc(s.name)} · ${esc(s.hint)}</option>`).join("")}</select></div>
       <div class="form-row"><label for="rt-reason">退回意见 *</label>
         <textarea id="rt-reason" placeholder="例如：验收标准缺少跨天重置的边界用例，请补充后重跑…"></textarea></div>
       <div class="form-row"><label class="radio-row"><input id="rt-force" type="checkbox" /> 超过最大轮次上限时强制继续（需人工确认）</label></div>
@@ -1371,7 +1434,7 @@
         <div class="at-grid">
           ${(at.members || []).map((m) => `<div class="at-member${m.ok ? "" : " at-off"}">
             <span class="dot${m.ok ? "" : " off"}"></span>
-            <div><b>${esc(m.label)}</b><div class="muted" style="font-size:11px">${esc(m.model)} · ${esc(m.ok ? (m.path || "已就绪") : "未检测到运行时")}</div></div>
+            <div><b>${esc(m.label)}</b><div class="muted" style="font-size:11px">${esc(m.model)} · ${esc(m.ok ? (m.path || "已就绪") : (m.reason || "未检测到运行时"))}</div></div>
           </div>`).join("")}
         </div>
         <div class="at-config">
@@ -1574,7 +1637,10 @@
     $("#at-check").addEventListener("click", async () => {
       toast("正在检测本机运行时…");
       const st = await loadAiTeamStatus(true);
-      if (st) toast(st.ok ? "四个成员运行时均已就绪" : "部分成员运行时未检测到，请查看检测结果", !st.ok);
+      if (st) {
+        const missing = st.members.filter(m => !m.ok).map(m => m.label.split(" · ")[0]);
+        toast(st.ready ? "已检测到全部成员运行时" : "未检测到运行时 · " + missing.join("、"), !st.ready);
+      }
     });
     const saveAt = async (extra = {}) => {
       const sandbox = $("#at-sandbox")?.value || "read-only";

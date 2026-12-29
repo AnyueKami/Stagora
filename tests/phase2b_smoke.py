@@ -528,7 +528,7 @@ def main() -> int:
             cur_row = c.execute("SELECT decision FROM flow_attempts WHERE native_task_id=?",
                                 ("local:smokeverdict",)).fetchone()
         check("报告结论不通过时自动退回上游并标记过期产物",
-              ret and nr["stage"] == "impl" and nr["stage_status"] == "running"
+              ret and nr["stage"] == "impl" and nr["stage_status"] in ("queued", "running")
               and nr["round"] == 2 and "auto_returned" in kinds and "stage_rejected" in kinds
               and stale_row["decision"] == "stale" and cur_row["decision"] != "stale",
               f"ret={ret} stage={nr['stage']} kinds={kinds}")
