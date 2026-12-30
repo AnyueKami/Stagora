@@ -49,3 +49,10 @@ def codex_directory(configured: str = "") -> Path | None:
     except OSError:
         pass
     return None
+
+def reasonix_cli(local):
+    import re
+    files = (local / "Programs/Reasonix/versions").glob("v*/reasonix-cli.exe")
+    return max((p for p in files if p.is_file()),
+               key=lambda p: tuple(map(int,re.findall(r"\d+",p.parent.name.split("_x64")[0]))),
+               default=Path(""))

@@ -66,7 +66,7 @@ print(json.dumps({"ok":True}))
 ''' % PASS, encoding="utf8")
         self.policy = dict(s.DEFAULT_FLOW_POLICY, auto_complete="after_verify", auto_return_on_reject=False)
         self.enterContext(patch.multiple(s, DATA_DIR=data, TMP_DIR=data, WB_DB=data/"test.db",
-            AI_TEAM_RUNNER=runner, project_workdir=lambda slug: str(root),
+            SUBMITTED=set(), AI_TEAM_RUNNER=runner, project_workdir=lambda slug: str(root),
             board_display_name=lambda slug: slug, role_model_options=lambda role: ["mock"],
             resolve_stage_agent=lambda *a: {"id":"mock","runtime":{"kind":"local","role":"docs"}},
             stage_executor=lambda stage:self.queue, maybe_dispatch=lambda *a:None,
@@ -94,8 +94,15 @@ print(json.dumps({"ok":True}))
             self.assertTrue(self.queue.items, self.card())
             self.queue.next()
 
+    def test_unmapped_success_requires_human(self):
+        self.rules_for(0)
+        self.run_to(4)
+        self.assertEqual(self.card()["stage"],"human")
+        self.assertEqual(json.loads(self.attempts()[-1]["checks"])["coverage"],{"AC01":"待人工"})
+
     def test_validated_auto_completion(self):
         self.rules_for(0)
+        self.rules.write_text(self.rules.read_text().replace("scenario ok","AC01 scenario ok"))
         self.run_to(4)
         self.assertEqual(self.card()["stage"], "done", self.attempts())
         attempts = self.attempts()
@@ -128,6 +135,89 @@ print(json.dumps({"ok":True}))
         self.assertEqual(self.card()["round"], 2)
         self.assertEqual(self.attempts()[2]["decision"], "rejected")
 
+    def test_rework_brief_and_limit(self):
+        self.policy["auto_return_on_reject"] = True
+        self.rules_for(1)
+        runner = self.data / "stub.py"
+        runner.write_text(runner.read_text(encoding="utf8").replace(
+            '    pathlib.Path("game.lua").write_text',
+            '    assert sys.argv[sys.argv.index("--max-steps")+1] == ("32" if pathlib.Path("game.lua").exists() else "80")\n    pathlib.Path("game.lua").write_text'
+        ), encoding="utf8")
+        with patch.object(s, "resolve_stage_agent", return_value={"id":"mock","runtime":{"kind":"local","role":"code"}}):
+            self.run_to(4)
+        attempts = [r for r in self.attempts() if r["stage"] == "impl"]
+        self.assertEqual([a["decision"] for a in attempts], ["pass", "pass"])
+        self.assertEqual([json.loads(a["checks"])["max_steps"] for a in attempts], [80, 32])
+        brief = Path(json.loads(attempts[-1]["dispatch"])["brief"]).read_text(encoding="utf8")
+        for hint in ("本轮局部返工", "AC01 enter game", "game.lua", "退回意见"):
+            self.assertIn(hint, brief)
+
+    def test_partial_failed_impl_is_rechecked(self):
+        self.run_to(1)
+        runner=self.data/"stub.py"
+        old=runner.read_bytes()
+        runner.write_text("from pathlib import Path;Path('unfinished.lua').write_text('partial');raise SystemExit(1)")
+        self.run_to(1)
+        self.assertEqual(self.card()["stage_status"],"waiting_input")
+        runner.write_bytes(old)
+        s.create_stage_task("demo",self.card(),"impl",2)
+        self.run_to(1)
+        self.assertEqual(s.last_changes("demo",self.rid)["files"],["game.lua","unfinished.lua"])
+
+    def test_direct_submit_failure(self):
+        with patch.object(self.queue,"submit",side_effect=RuntimeError("offline")):
+            self.run_to(1)
+        self.assertEqual(self.card()["stage"],"impl")
+        self.assertEqual(self.card()["stage_status"],"waiting_input")
+        self.assertEqual(self.attempts()[0]["decision"],"pass")
+        self.assertEqual(self.attempts()[1]["decision"],"fail")
+
+    def test_new_file_after_impl(self):
+        self.run_to(2)
+        (self.root/"unexpected.lua").write_text("extra")
+        self.queue.next()
+        self.assertIn("版本",self.card()["blocked_reason"])
+
+    def test_rename_triggers_both_modules(self):
+        file=self.root/"old.lua"
+        file.write_text("data")
+        for args in (["add","old.lua"],["-c","user.name=Test","-c","user.email=test@example.org","commit","-qm","old"]):
+            v.git(self.root,*args)
+        folder=self.root/"reports"
+        before=v.snapshot(self.root,folder)
+        v.git(self.root,"mv","old.lua","new.lua")
+        self.assertEqual(v.changes(self.root,folder,before)["files"],["new.lua","old.lua"])
+
+    def test_different_checks_not_stalled(self):
+        self.policy["auto_return_on_reject"]=True
+        self.rules_for(1)
+        self.run_to(3)
+        self.rules.write_text(self.rules.read_text().replace('"name": "review"','"name": "other"'))
+        self.run_to(2)
+        self.assertIn("失败检查已变化",self.card()["blocked_reason"])
+        self.assertNotIn("无进展",self.card()["blocked_reason"])
+        self.assertEqual(self.card()["stage_status"],"waiting_input")
+
+    def test_client_without_flow_is_manual(self):
+        with s.wb_connect() as c:
+            c.execute("INSERT OR REPLACE INTO project_meta(board_slug,prefix,scope,created_at) VALUES('demo','DEMO','client',0)")
+        self.run_to(3)
+        self.assertEqual(self.card()["stage"],"human")
+        self.assertFalse(self.queue.items)
+        self.assertIn("服务端交接报告",next(self.data.glob("*-review-r1-*.md")).read_text(encoding="utf8"))
+
+    def test_cli_result_diagnostics(self):
+        from ai_team_runner import workbuddy_result
+        result='{"type":"result","result":"report"}'
+        for prefix in ("\ufeff","notice\n",'{"type":"assistant"}\n'):
+            self.assertEqual(workbuddy_result(prefix+result)[0],"report")
+        cases=["", "unexpected", '{"is_error":true,"result":"secret content"}','{"type":"result"}']
+        errors=[]
+        for item in cases:
+            self.assertFalse(workbuddy_result(item,errors)[0])
+        self.assertEqual(len(set(errors)),4)
+        self.assertNotIn("secret content",str(errors))
+
     def test_version_drift(self):
         self.run_to(2)
         (self.root/"game.lua").write_text("return 43")
@@ -142,10 +232,53 @@ print(json.dumps({"ok":True}))
         self.assertEqual(json.loads(self.attempts()[-1]["checks"])["calls"], 0)
 
     def test_startup_recovery(self):
+        s.SUBMITTED.discard(self.card()["current_task_id"])
+        with s.wb_connect() as c:
+            c.execute("UPDATE flow_cards SET stage_status='running'")
         s.recover_interrupted()
         self.queue.next()
         self.assertEqual(self.card()["stage_status"], "waiting_input")
         self.assertEqual(self.attempts()[0]["decision"], "interrupted")
+
+    def test_resume_queue_once(self):
+        self.queue.items.clear()
+        s.SUBMITTED.discard(self.card()["current_task_id"])
+        s.recover_interrupted()
+        s.recover_interrupted()
+        self.assertEqual(len(self.queue.items), 1)
+        self.queue.next()
+        self.assertEqual(self.card()["stage"], "impl")
+
+    def test_cancel_queued(self):
+        s.cancel_stage("demo", self.card())
+        self.queue.next()
+        self.assertEqual(self.card()["stage_status"], "blocked")
+        self.assertEqual(self.attempts()[0]["decision"], "cancelled")
+
+    def test_isolated(self):
+        s.cancel_stage("demo", self.card())
+        self.queue.next()
+        with s.wb_connect() as c:
+            c.execute("INSERT INTO project_checks VALUES('demo',?)",
+                      (json.dumps(dict(git=True, isolate=True, strict=False, timeout=10)),))
+            c.execute("UPDATE flow_cards SET stage='draft'")
+        self.rules_for(0)
+        original = self.root / "game.lua"
+        original.write_text("dirty user change")
+        s.start_flow("demo",self.rid)
+        self.run_to(4)
+        card = self.card()
+        self.assertEqual(card["stage"],"human",card)
+        self.assertEqual(original.read_text(),"dirty user change")
+        s.publish_card("demo",card)
+        self.assertEqual(original.read_text(),"return 42")
+        original.write_text("new manual changes")
+        with self.assertRaises(ValueError):
+            s.publish_card("demo",self.card(),True)
+        self.assertEqual(original.read_text(),"new manual changes")
+        original.write_text("return 42")
+        s.publish_card("demo",self.card(),True)
+        self.assertEqual(original.read_text(),"dirty user change")
 
     def test_stale(self):
         s.create_stage_task("demo", self.card(), "plan", 2)
@@ -181,6 +314,14 @@ print(json.dumps({"ok":True}))
         self.run_to(3)
         self.assertIn("没有可用", self.card()["blocked_reason"])
         self.assertEqual(json.loads(self.attempts()[-1]["checks"])["calls"], 0)
+
+    def test_frozen(self):
+        self.rules_for(0)
+        with patch.dict(s.STAGE_BY_ID["review"],filename="other.md",role="changed"):
+            self.run_to(4)
+            self.assertEqual(self.card()["stage"],"human")
+            self.assertEqual(s.frozen("demo",self.rid)["review"]["filename"],"review.md")
+            self.assertTrue((Path(self.attempts()[2]["archive"])/"review.md").is_file())
 
     def test_preexisting_change(self):
         (self.root/"old.lua").write_text("before")

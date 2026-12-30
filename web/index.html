@@ -3,16 +3,16 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Stagora · 四环节工作台</title>
+  <title>Stagora · 多 Agent 工作台</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div id="app">
     <!-- 全局左侧导航（Jira 风格） -->
     <aside class="global-nav">
-      <div class="brand" title="Stagora · 序场 · 四环节工作台">
+      <div class="brand" title="Stagora · 序场 · 多 Agent 工作台">
         <div class="brand-mark">S</div>
-        <div class="brand-text">Stagora<br/><span>四环节工作台</span></div>
+        <div class="brand-text">Stagora<br/><span>多 Agent 工作台</span></div>
       </div>
 
       <div class="nav-section-label">项目</div>
@@ -26,7 +26,7 @@
       <div id="gateway-badge" class="gateway-badge">
         <span class="dot"></span><span>Gateway 检测中</span>
       </div>
-      <div class="nav-phase">阶段 1 · 游戏研发四环节</div>
+      <div class="nav-phase">V8 · 多项目研发</div>
     </aside>
 
     <!-- 主区域 -->
@@ -41,6 +41,8 @@
         </div>
         <div class="header-actions">
           <input id="search-input" class="search" type="search" placeholder="搜索编号、标题、执行者…" />
+          <button id="btn-inbox" class="btn btn-subtle" type="button">决策收件箱</button>
+          <button id="btn-project-studio" class="btn btn-subtle" type="button">协作中心</button>
           <button id="btn-refresh" class="btn btn-subtle" type="button" title="刷新数据">↻ 刷新</button>
           <button id="btn-dispatch" class="btn btn-subtle" type="button" title="立即触发 Hermes 派发">▶ 派发一次</button>
           <button id="btn-create" class="btn btn-primary" type="button">＋ 一句话建卡</button>
@@ -110,6 +112,7 @@
 
     <div id="toast" class="toast"></div>
   </div>
+  <script src="/studio.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

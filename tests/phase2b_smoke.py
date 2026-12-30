@@ -1,6 +1,6 @@
 """阶段 2B 上线前必测（不触发真实模型调用）。
 
-运行：python tests/phase2b_smoke.py
+运行：python -B tests/isolated_smoke.py
 覆盖：首屏与接口时延、零 Agent 拦截、待定零模型调用、重复启动幂等、
 项目范围约束注入、项目隔离与附件越界、暂停/提问/轮次上限、流程模板与策略持久化、
 Gateway 离线回退逻辑、重启对账不重复执行。
@@ -125,10 +125,10 @@ def main() -> int:
         with server.kanban_connect(board) as c:
             n = c.execute("SELECT COUNT(*) FROM tasks WHERE id=?", (tid,)).fetchone()[0]
         check("待定卡不创建原生任务（零模型调用）", n == 0)
-        c1, _ = req(f"/api/boards/{board}/flow/{tid}/pause", {"reason": "smoke"})
-        c2, _ = req(f"/api/boards/{board}/flow/{tid}/resume", {})
-        c3, _ = req(f"/api/boards/{board}/flow/{tid}/ask", {"question": "smoke question"})
-        check("暂停/恢复/提问接口", c1 == 200 and c2 == 200 and c3 == 200)
+        c1, _ = req(f"/api/boards/{board}/flow/{tid}/pause", {"expected":"","revision":0,"reason": "smoke"})
+        c2, _ = req(f"/api/boards/{board}/flow/{tid}/resume", {"expected":"","revision":0})
+        c3, _ = req(f"/api/boards/{board}/flow/{tid}/ask", {"expected":"","revision":0,"question": "smoke question"})
+        check("待定卡拒绝暂停/恢复/提问", c1 == 400 and c2 == 400 and c3 == 400)
         # 清理该待定卡的元数据
         with server.wb_connect() as c:
             for t in ("issue_meta", "local_comments"):
@@ -273,7 +273,7 @@ def main() -> int:
     out_dir = server.stage_project_dir(board, "客户端", "SMOKE-3")
     check("统一项目/分组身份块",
           name in ctx and "客户端" in ctx and "SMOKE-3" in ctx
-          and "项目修改范围约束" in ctx and "同分组既有记录" in ctx,
+          and "项目修改范围约束" in ctx and "有效决策与来源" in ctx,
           f"{name} / {out_dir.name}")
     wd = server.project_workdir(board)
     safe = server.safe_dirname("../ hazards:?")
@@ -371,12 +371,14 @@ def main() -> int:
     # 9c. 直连执行端到端（stub runner，不调用真实模型，不创建 Hermes 协调者任务）
     stub = server.TMP_DIR / "smoke-stub-runner.py"
     stub.write_text(
-        "import argparse, json, pathlib\n"
+        "import argparse, json, pathlib, sqlite3\n"
         "ap = argparse.ArgumentParser()\n"
         "ap.add_argument('--out', required=True)\n"
         "a, _ = ap.parse_known_args()\n"
         "p = pathlib.Path(a.out); p.parent.mkdir(parents=True, exist_ok=True)\n"
         "p.write_text('STUB DELIVERABLE\\n', encoding='utf-8')\n"
+        f"with sqlite3.connect({str(server.WB_DB)!r}) as c:\n"
+        "    c.execute(\"UPDATE flow_cards SET paused=1 WHERE current_task_id=?\", ('local:'+p.parent.name,))\n"
         "print(json.dumps({'ok': True, 'message': 'stub'}, ensure_ascii=False))\n",
         encoding="utf-8")
     orig_runner = server.AI_TEAM_RUNNER
@@ -386,12 +388,13 @@ def main() -> int:
         code, d = req(f"/api/boards/{board}/issues",
                       {"title": "SMOKE 直连端到端", "module": "未分类", "auto_start": False})
         rid = d.get("task_id") if code == 201 else ""
-        # 暂停该卡，避免运行中的服务推进器抢先派发下一环节（stub 之外不触发真实模型）
+        # 由 stub 在结束前暂停交接。提前暂停会阻止排队任务启动。
         with server.wb_connect() as c:
-            c.execute("UPDATE flow_cards SET paused=1 WHERE board_slug=? AND root_task_id=?", (board, rid))
             card = c.execute("SELECT * FROM flow_cards WHERE board_slug=? AND root_task_id=?",
                              (board, rid)).fetchone()
-        nid = server.create_stage_task(board, dict(card), "plan", 1)
+        from unittest.mock import patch
+        with patch.object(server, "project_checks", return_value={"isolate": False}):
+            nid = server.create_stage_task(board, dict(card), "plan", 1)
         with server.kanban_connect(board) as c:
             native = c.execute("SELECT COUNT(*) FROM tasks WHERE id=?", (nid,)).fetchone()[0]
         status = ""
@@ -493,6 +496,7 @@ def main() -> int:
         server.FLOW_POLICY_JSON = cfg_orig
         cfg_tmp2.unlink(missing_ok=True)
     vrid = ""
+    orig_enqueue = server.enqueue_stage
     orig_create, orig_dispatch, orig_policy = (server.create_stage_task, server.maybe_dispatch,
                                                server.load_flow_policy)
     try:
@@ -500,7 +504,7 @@ def main() -> int:
                       {"title": "SMOKE 结论自动退回", "module": "未分类", "auto_start": False})
         vrid = d.get("task_id") if code == 201 else ""
         with server.wb_connect() as c:
-            c.execute("UPDATE flow_cards SET stage='verify',stage_status='done',round=1,paused=1,"
+            c.execute("UPDATE flow_cards SET stage='verify',stage_status='done',round=1,paused=0,"
                       "current_task_id=? WHERE board_slug=? AND root_task_id=?",
                       ("local:smokeverdict", board, vrid))
             c.execute("INSERT INTO flow_attempts(board_slug,root_task_id,stage,round,native_task_id,"
@@ -513,7 +517,7 @@ def main() -> int:
                        "pass", int(time.time())))
             card = dict(c.execute("SELECT * FROM flow_cards WHERE board_slug=? AND root_task_id=?",
                                   (board, vrid)).fetchone())
-        server.create_stage_task = lambda *a, **k: "local:smokeverdict2"
+        server.enqueue_stage = lambda *a, **k: None
         server.maybe_dispatch = lambda *a, **k: None
         v = {"verdict": "reject", "evidence": ["验收结论 不通过（FAIL）"],
              "report": "verify-report.md", "mtime": int(time.time())}
@@ -538,7 +542,7 @@ def main() -> int:
         server.load_flow_policy = orig_policy
         # 9d-2: 推进器读到 reject 时必须走自动退回，不能写 stage_passed / decision=pass
         with server.wb_connect() as c:
-            c.execute("UPDATE flow_cards SET stage='verify',stage_status='done',round=1,paused=1,"
+            c.execute("UPDATE flow_cards SET stage='verify',stage_status='done',round=1,paused=0,"
                       "current_task_id=? WHERE board_slug=? AND root_task_id=?",
                       ("local:smokeverdict", board, vrid))
             c.execute("UPDATE flow_attempts SET decision='pass' WHERE native_task_id=?",
@@ -569,6 +573,7 @@ def main() -> int:
     finally:
         server.create_stage_task, server.maybe_dispatch = orig_create, orig_dispatch
         server.load_flow_policy = orig_policy
+        server.enqueue_stage = orig_enqueue
         if vrid:
             with server.wb_connect() as c:
                 for t in ("issue_meta", "local_comments"):
@@ -655,7 +660,7 @@ def main() -> int:
                       {"title": "SMOKE 附条件通过", "module": "未分类", "auto_start": False})
         cid = d.get("task_id") if code == 201 else ""
         with server.wb_connect() as c:
-            c.execute("UPDATE flow_cards SET stage='review',stage_status='done',round=1,paused=1,"
+            c.execute("UPDATE flow_cards SET stage='review',stage_status='done',round=1,paused=0,"
                       "current_task_id=? WHERE board_slug=? AND root_task_id=?",
                       ("local:smokecond", board, cid))
             c.execute("INSERT INTO flow_attempts(board_slug,root_task_id,stage,round,native_task_id,"
@@ -786,4 +791,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit("请运行 python -B tests/isolated_smoke.py，避免写入日常看板")

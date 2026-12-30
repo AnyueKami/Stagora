@@ -1,5 +1,11 @@
 # Stagora · 序场
 
+[单人质量模式与离线验收](docs/单人质量模式.md) · 自动纠错、跨模型接管与恢复
+
+**V8.0 入口**　先读 [使用、升级与回退](docs/V8使用与验收.md) 和 [离线测试报告](docs/V8离线测试报告.md)。一键验证运行 `python -B tests/offline.py`。首页可开决策收件箱，任务协作中心提供逐项验收、经验审核和接口协商。双击 demo.bat 启动零模型费用演示，正式使用运行 start.bat。新建待定卡后，简单需求启动四环节，多分支需求进入「协作中心」。[开发进度与验证](docs/开发进度.md)。
+
+本机任务支持停止进程树、重启恢复队列、独立 Git 工作区、人工合入与撤销。独立模式默认关闭，详见 [任务隔离与恢复](docs/任务隔离与恢复.md)。
+
 本机直连新版使用 **③ 工程验证 → ④ 功能验收 → 人工确认**。项目测试清单、检查结果、旧卡恢复和适用范围见 [工程验证指南](docs/工程验证.md)。下方阶段 2B 说明保留作为原版记录。
 
 > 造词：**stage**（环节）+ **agora**（古希腊交接货物与消息的广场）。中文别称「序场」，Git 仓库名 `stagora`。
@@ -9,7 +15,7 @@
 - 后端：`server.py`（Python 标准库，无第三方依赖）、`ai_team_runner.py`
 - 前端：`web/`（原生 HTML / CSS / JS，无构建步骤）
 - 默认地址：http://127.0.0.1:8765
-- 当前版本：**阶段 2B 已完成并落档**；阶段 3（并行分支、依赖图、跨项目汇总等）暂缓，等实际使用中出现需求再开发
+- 下文为阶段 2B 历史说明。以 V8 使用与验收为准。
 
 ## ⚠️ 先读：这是一个单机本机工作台
 
@@ -57,7 +63,7 @@ python server.py
 
 停止用 `stop.bat`，备份用 `backup.bat`（同时打包 `data/` 与 Hermes 看板/附件）。
 
-自检（需服务在线、且本机至少建了一个项目）：`python tests/phase2b_smoke.py`，共 69 项，不绑定任何具体项目或具体配置。
+隔离兼容性自检（自动创建临时项目）：`python -B tests/isolated_smoke.py`，共 69 项，不绑定任何具体项目或具体配置。
 
 ## 使用方式
 
@@ -78,7 +84,7 @@ ai_team_runner.py      本机 ai-team 执行通道
 web/                   前端三件套
 data/*.example.json    可入库的配置示例；data/*.json 为本机私有配置
 start.bat / stop.bat / setup.bat / backup.bat
-tests/phase2b_smoke.py 上线前必测
+tests/isolated_smoke.py 隔离兼容性自检
 docs/使用指南.md        完整操作手册（配置 Agent / 建项目 / 跑流程 / 卡住处理 / 备份）
 docs/                  设计方案 + 阶段 0/1/2A 验收指南 + 阶段 2B 落档报告
 ```
@@ -87,7 +93,7 @@ docs/                  设计方案 + 阶段 0/1/2A 验收指南 + 阶段 2B 落
 
 **仓库 = 纯工具代码；配置和数据 = 各自本机。** 详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-- 改代码（工具本身的问题）：改 `server.py`、`ai_team_runner.py`、`web/*`、`tests/*`，跑 `python tests/phase2b_smoke.py` 后提 PR。
+- 改代码（工具本身的问题）：改 `server.py`、`ai_team_runner.py`、`web/*`、`tests/*`，跑 `python -B tests/isolated_smoke.py` 后提 PR。
 - 改本机行为（流程策略、四环节模板、模块、项目修改范围、Agent 绑定与模型）：直接在网站的「流程设置 / 项目概览 / Agent 与阶段」里改，写入 `data/*.json`，**不提交**。
 - 源码里不允许硬编码任何具体项目名、个人目录、个人 Agent 名。
 - 已知限制见 `docs/阶段2B-上线前必测与落档报告.md`：修改范围约束是提示词 + 审计级而非文件系统沙箱；成员 CLI 未上报 token 用量，界面不估算成本。

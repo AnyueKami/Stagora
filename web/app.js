@@ -85,6 +85,22 @@
   // ---------- 数据加载 ----------
   async function loadHealth() {
     state.health = await api("/api/health");
+    const version=$(".nav-phase");
+    if(state.health.demo) {
+      version.textContent="离线演示 · 模拟模型";
+      $("#project-name").title="临时数据，关闭服务后清除";
+      $("#btn-new-project").hidden=true;
+      $("#btn-dispatch").hidden=true;
+    } else if(state.health.build==="8.0"){
+      version.textContent="V8.0 · 本机工作台";
+      $("#upgrade-alert")?.remove();
+    } else if(!$("#upgrade-alert")){
+      const notice=document.createElement("div");
+      notice.id="upgrade-alert";
+      notice.textContent="当前使用旧服务，尚未加载 V8.0。请确认无活动任务，关闭本工程旧版 server.py，再运行 start.bat 并刷新。离线演示可直接运行 demo.bat。";
+      document.querySelector(".main").prepend(notice);
+      version.textContent="旧后端 · 等待重启";
+    }
     renderGatewayBadge();
   }
 
@@ -110,7 +126,9 @@
 
   async function loadIssues(silent = false) {
     if (!state.slug) return;
-    const d = await api(`/api/boards/${encodeURIComponent(state.slug)}/issues`);
+    const slug = state.slug;
+    const d = await api(`/api/boards/${encodeURIComponent(slug)}/issues`);
+    if (state.slug !== slug) return;
     state.issues = d.issues;
     $("#issue-count").textContent = `${d.issues.length} 个任务`;
     $("#last-updated").textContent = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
@@ -127,6 +145,7 @@
 
   async function loadDetail(id, silent = false) {
     const d = await api(`/api/boards/${encodeURIComponent(state.slug)}/issues/${encodeURIComponent(id)}`);
+    if (silent && state.selectedId !== id) return;
     state.detail = d.issue;
     if (!silent) {
       state.selectedId = id;
@@ -343,7 +362,8 @@
     const activeRun = x.runs.slice().reverse().find((r) => r.status === "running");
     const agentName = isFlow && f.current_agent ? agentLabel(f.current_agent) : (activeRun?.profile || x.assignee);
     const stepIdx = stages().findIndex((s) => s.id === f.stage);
-    const progress = isFlow && stepIdx >= 0 ? `${stepIdx + 1}/4` : "";
+    const branches=f.graph?Object.values(JSON.parse(f.graph).nodes):[];
+    const progress = branches.length ? branches.filter(n=>n.state==="passed").length+"/"+branches.length : isFlow && stepIdx >= 0 ? `${stepIdx + 1}/4` : "";
     const blocked = f.stage_status === "blocked" || f.stage_status === "waiting_input" || x.status === "blocked";
     return `<div class="card${state.selectedId === x.id ? " selected" : ""}${blocked ? " card-blocked" : ""}${isFlow && f.stage_status === "waiting_human" ? " card-human" : ""}" data-id="${esc(x.id)}">
       <div class="card-top">
@@ -459,6 +479,8 @@
       box.innerHTML = `
         <h3>③ 工程验证与 ④ 功能验收</h3>
         <p class="field-note">本机直连执行。先跑项目检查，失败时直接交回错误证据。未配置流程测试时，实机操作交给人工确认。</p>
+        <label class="radio-row"><input id="check-isolate" type="checkbox" ${cfg.isolate ? "checked" : ""}> 新启动的直连卡使用独立 Git 工作区</label>
+        <p class="field-note">每卡在项目旁创建一份检出，包含未提交的代码，忽略文件需要另行准备。大工程请先确认磁盘空间。人工通过时再合入，已启动的卡不变。</p>
         <label class="radio-row"><input id="check-git" type="checkbox" ${cfg.git ? "checked" : ""}> ③ 检查 Git 差异格式（本卡改过的已跟踪文件）</label>
         <label class="radio-row"><input id="check-strict" type="checkbox" ${cfg.strict ? "checked" : ""}> 缺少适用的专项或流程测试时暂停，等待补齐</label>
         <div class="form-row"><label>每项超时（秒）</label><input class="input" id="check-timeout" type="number" min="1" max="3600" value="${Number(cfg.timeout)}"></div>
@@ -468,7 +490,7 @@
       box.oninput = () => { box.dataset.edited = "1"; };
       $("#check-save").onclick = async () => {
         try {
-          await api(url, {method:"POST", body:JSON.stringify({git:$("#check-git").checked,
+          await api(url, {method:"POST", body:JSON.stringify({isolate:$("#check-isolate").checked, git:$("#check-git").checked,
             strict:$("#check-strict").checked, timeout:Number($("#check-timeout").value)})});
           delete box.dataset.edited;
           toast("项目验证设置已保存");
@@ -478,15 +500,54 @@
     } catch (e) { box.textContent = "读取验证配置失败 · " + e.message; }
   }
 
+  function qualityPanel(f) {
+    const q=f.quality;
+    if(!q)return "";
+    const last=f.attempts.filter(a=>a.stage===(f.graph?"node:_join":"verify")).at(-1);
+    const current=f.graph?last?.native_task_id===JSON.parse(f.graph).nodes._join.run:last?.round===f.round;
+    const rows=current?last?.evidence?.rows||[]:[];
+    const latest=f.attempts.filter(a=>a.evidence?.rows?.length).at(-1);
+    const results=(latest?.evidence?.rows||[]).map(r=>`<p>${esc(r.name)} · ${esc(r.inconclusive?"未验证":({pass:"通过",fail:"失败",skip:"不适用",unknown:"缺少差异",unavailable:"未执行"}[r.status]||r.status))}
+      ${esc(r.detail||r.observed||"")} ${r.log?`<a target="_blank" rel="noopener" href="/api/boards/${encodeURIComponent(state.slug)}/attachments/${encodeURIComponent(latest.native_task_id)}/${encodeURIComponent(r.log)}">检查日志</a>`:""}</p>`).join("");
+    const items=(q.required.length?q.required:["未编号"]).map(id=>{
+      const match=rows.filter(r=>r.covers?.includes(id)||r.observed?.toUpperCase().split(/[^A-Z0-9_-]+/).includes(id));
+      const failed=match.find(r=>r.status==="fail");
+      const passed=last?.decision==="pass"&&match.find(r=>r.status==="pass"&&r.observed&&!r.inconclusive);
+      const step=q.items.find(x=>x.includes(id))||q.request;
+      return `<p><b>${esc(id)}</b> · ${failed?"失败 · "+esc(failed.name):passed?"实测通过 · "+esc(passed.name):"未验证 · 按原话复现并记录预期与实际结果，附截图或日志"}<br>${esc(step)}</p>`;
+    }).join("");
+    const moves=q.moves.map(m=>`<p>${esc(m.owner||"待定位")} · ${esc(m.checks.join("、"))} · ${esc(m.reason)} · ${esc(m.actor[1])}${m.action==="stop"?"":" → "+esc(m.target)} · 当时剩余 ${Number(m.remaining)} 轮${esc((m.budgets||[]).map(b=>b.calls!=null?" · "+b.scope+"余 "+b.calls+" 次派发":"").join(""))}</p>`).join("");
+    return `<div class="callout"><b>质量记录 · ${esc(q.mode)} · 检查版 ${esc(q.version.slice(0,10))}</b>
+      ${items}${results?`<details><summary>最近检查 · ${esc(latest.native_task_id)}</summary>${results}</details>`:""}${moves}${q.note?"<p>"+esc(q.note)+"</p>":""}
+      <p>查看「协作中心 → 证据」中的日志、补丁和 AI 判断。</p>
+      ${f.stage==="done"?"":`<button class="btn" id="q-hold">${q.hold?"恢复自动接管":"暂停自动接管"}</button>
+      <button class="btn" id="q-note">补充信息</button>
+      ${["blocked","waiting_input"].includes(f.stage_status)?'<button class="btn" id="q-now">立即换人</button>':""}`}</div>`;
+  }
+
   function checkResults(a) {
     const e = a.evidence;
     if (!e || !Array.isArray(e.rows)) return "";
     const labels = { pass:"通过", fail:"失败", unavailable:"未执行", unknown:"缺少差异", skip:"不适用" };
     return `<div class="muted">模型派发 ${Number(e.calls)} 次 · 任务单 ${Number(e.input_chars || 0)} 字符 · 输出 ${Number(e.output_chars || 0)} 字符${e.files != null ? " · 变更文件 " + Number(e.files) : ""}</div>
+      ${e.reproduced?.length?`<p>优先复测 · ${esc(e.reproduced.map(r=>r.name+" "+r.status+" "+(r.log||"")).join("，"))}</p>`:""}
+      ${e.cli?`<p>${esc(e.cli)} · ${esc(e.actual)} · ${esc(e.session)}</p>`:""}
+      ${e.coverage ? `<pre>验收映射 ${esc(JSON.stringify(e.coverage,null,2))}</pre>` : ""}
+      ${e.max_steps ? `<p>Reasonix 工具轮数上限 ${esc(e.max_steps)}</p>` : ""}
+      ${e.usage ? `<p>输入 ${e.usage.input_tokens??"未知"} · 输出 ${e.usage.output_tokens??"未知"} · 缓存读取 ${e.usage.cached_input_tokens??"未知"} · 未缓存输入 ${e.usage.input_tokens!=null && e.usage.cached_input_tokens!=null ? e.usage.input_tokens-e.usage.cached_input_tokens : "未知"} · 请求 ${e.usage.requests??"未知"}</p>` : ""}
+      ${e.version ? `<details><summary>实施版本 <code>${esc(e.version)}</code> · 查看变更文件</summary>
+        <pre style="white-space:pre-wrap">${esc((e.changed || []).join("\n") || "无代码差异")}</pre></details>` : ""}
+      ${e.log?.length ? `<details><summary>执行日志</summary><pre style="white-space:pre-wrap">${esc(e.log.join("\n"))}</pre></details>` : ""}
       ${e.warning ? `<p class="tag tag-orange">${esc(e.warning)}</p>` : ""}
-      ${e.rows.map(r => `<div class="list-row"><span class="tag ${r.status === "pass" ? "tag-green" : r.status === "skip" ? "" : "tag-red"}">${esc(labels[r.status] || r.status)}</span>
-        ${esc(r.name)} <span class="muted">${r.code != null ? "exit " + Number(r.code) : ""} ${r.seconds != null ? Number(r.seconds) + "s" : ""}</span>
+      ${e.rows.map(r => `<div class="list-row"><span class="tag ${r.status === "pass" && !r.inconclusive ? "tag-green" : r.status === "skip" ? "" : "tag-red"}">${esc(r.inconclusive?"待核实":labels[r.status] || r.status)}</span>
+        ${esc(r.name)} ${esc(r.origin||"")} <span class="muted">${r.code != null ? "exit " + Number(r.code) : ""} ${r.seconds != null ? Number(r.seconds) + "s" : ""}</span>
+        ${r.observed ? `<p>${esc(r.observed)}</p>` : ""}
         ${r.detail ? `<details><summary>错误摘要</summary><pre style="white-space:pre-wrap">${esc(r.detail)}</pre></details>` : ""}</div>`).join("")}`;
+  }
+
+  function studio(card,initial) {
+    if (!state.health?.demo && state.health?.build!=="8.0") return toast("请关闭旧版服务后运行 start.bat",true);
+    window.openStudio({initial,slug:state.slug,card,api,esc,demo:state.health?.demo,refresh:()=>loadIssues(true),openCard:loadDetail,evidence:checkResults});
   }
 
   function renderOverview() {
@@ -541,6 +602,7 @@
         </div>
       </div>
       <div class="panel" style="margin-top:14px">
+        <button class="btn btn-primary" id="project-studio">协作中心 · 项目质量、预算与知识</button>
         <div id="project-checks" data-slug="${esc(state.slug)}"></div>
       </div>
       <div class="panel" style="margin-top:14px">
@@ -559,6 +621,7 @@
       </div>`;
 
     $$("#overview [data-open]").forEach((el) => el.addEventListener("click", () => loadDetail(el.dataset.open)));
+    $("#project-studio").onclick=()=>studio(null);
     renderChecks(state.slug);
     const scSave = $("#sc-save");
     if (scSave) scSave.addEventListener("click", async () => {
@@ -567,7 +630,7 @@
           method: "POST",
           body: JSON.stringify({ scope: $("#sc-select").value, scope_note: $("#sc-note").value.trim() }),
         });
-        toast("项目修改范围已保存，后续阶段任务单立即生效");
+        toast("项目修改范围已保存，新启动的卡片生效");
         await loadBoards(); renderProjectHeader(); renderOverview();
       } catch (e) { toast(e.message, true); }
     });
@@ -658,11 +721,11 @@
             <div class="field-note">达到上限、或本轮阻塞项没有比上轮减少（疑似无进展/范围扩张）时，自动转人工处理，避免在 ②↔③ 之间空转。</div></div>
           <div class="form-row"><label for="fp-verify-mode">④ 功能验收模式（省额度）</label>
             <select id="fp-verify-mode" class="select">
-              <option value="light"${p.verify_mode !== "full" && p.verify_mode !== "skip" ? " selected" : ""}>轻量抽检（默认）：平台先做 0-token 校验，③ 结论移交人工，模型只读最小清单并限 10 行报告</option>
-              <option value="full"${p.verify_mode === "full" ? " selected" : ""}>沿用主用模型：仍去重与限长，但不降级模型</option>
+              <option value="light"${p.verify_mode !== "full" && p.verify_mode !== "skip" ? " selected" : ""}>轻量功能验收（默认） · 核对原话、关键场景与证据，报告最多 10 行</option>
+              <option value="full"${p.verify_mode === "full" ? " selected" : ""}>完整验收 · 逐项核对验收标准</option>
               <option value="skip"${p.verify_mode === "skip" ? " selected" : ""}>跳过 AI 验收：③ 通过后直接交人工验收，不再消耗模型额度</option>
             </select>
-            <div class="field-note">③/④ 的上游交付物已按路径去重并切片，避免把几十 KB 方案与上轮长报告每轮重读一遍。</div></div>
+            <div class="field-note">轻量直连每轮通常派发一次，只读摘要，不重复工程审查。保留已登记的功能检查。精确单行文案替换可免模型，显示效果仍需人工确认。</div></div>
           <div class="form-row"><label for="fp-return-stage">自动退回目标环节</label>
             <select id="fp-return-stage" class="select">
               <option value="plan"${p.auto_return_stage === "plan" ? " selected" : ""}>① 策划方案</option>
@@ -675,7 +738,7 @@
       </div>
 
       <div class="agent-section">
-        <div class="agent-section-head"><h2>📝 四环节职责与交付物模板</h2><span class="muted">改完立即生效于新建阶段任务</span></div>
+        <div class="agent-section-head"><h2>📝 四环节职责与交付物模板</h2><span class="muted">保存后用于新启动的卡，进行中的卡保留启动模板</span></div>
         ${tpl.map((s, i) => `<div class="tpl-card">
           <div class="tpl-head"><strong>${esc(s.name)}</strong><span class="muted">${esc(s.id)} · 产物文件名 <code>${esc(s.filename)}</code></span></div>
           <div class="form-grid">
@@ -714,7 +777,7 @@
           deliverable: $("#tpl-deliv-" + i).value.trim(),
         }));
         await api("/api/flow-templates", { method: "POST", body: JSON.stringify({ templates: items }) });
-        toast("四环节模板已保存，后续阶段任务单立即生效");
+        toast("四环节模板已保存，新启动的卡片生效");
         await loadHealth(); await loadFlowSettings();
       } catch (e) { toast(e.message, true); }
     });
@@ -818,6 +881,10 @@
         else if (f.stage_status === "blocked") nextHint = `流程阻塞：${f.blocked_reason || "请检查阶段任务"}。可点击「重试当前阶段」。`;
         else nextHint = `当前处于「${stageName(f.stage)}」，由 ${agentLabel(f.current_agent)} 执行。完成后自动交给下一环节。`;
         if (f.paused) nextHint = "⏸ 已人工暂停：" + (f.pause_reason || "未填原因") + "。点击「恢复」后继续推进。";
+        if (f.stage==="human" && !f.graph && f.events?.some(e=>e.kind==="verify_skipped" && e.detail?.includes("未配置流程检查")) && f.attempts?.at(-1)?.stage==="review")
+          nextHint="③ 已完成，未配置流程检查，④ 未执行。请先核对服务端交接报告并人工实测，联调结果尚未确认。";
+        if (f.graph && f.stage==="human") nextHint="联合验证完成，请进入协作中心查看证据与未覆盖项，再决定是否合入。";
+        if (f.graph && !["done","human"].includes(f.stage)) nextHint="父任务 · 进入协作中心查看分支、审批方案或回复问题。"+(f.blocked_reason||"");
         if (f.quota_hint) nextHint += " ⚠ 疑似模型额度/限流问题：若主用模型不可用，可点「🔄 切换模型重试」显式切换到已登记的备用模型；工具不会自动换模型。";
       } else {
         nextHint = x.status === "done" ? "已完成并保留最终交付物。" :
@@ -825,13 +892,21 @@
           "存量任务，可按原生状态操作或派发。";
       }
       const board = state.boards.find((b) => b.slug === state.slug);
-      const scale = (f.total_elapsed_seconds || 0) > 0 ? `累计耗时 ${fmtSec(f.total_elapsed_seconds)} · 成本：Hermes 未上报 token 用量，仅显示登记模型与耗时` : "成本：Hermes 未上报 token 用量";
+      const breakdown=Object.entries(f.stage_usage||{}).map(([key,t])=>{
+        const name=({preflight:"前置复核",diagnosis:"独立诊断"})[key]||stageName(key);
+        const value=t.measured?t.tokens.toLocaleString()+" Token":t.unknown?"未上报": "0 Token";
+        const missing=t.unknown&&t.measured?"，另有 "+t.unknown+" 轮未上报":"";
+        return `<div><b>${esc(name)}</b>　${value} · ${t.calls} 次派发 · ${t.rounds} 轮${missing}</div>`;
+      }).join("");
+      const scale = `累计耗时 ${fmtSec(f.total_elapsed_seconds || 0)} · 已记录派发 ${Number(f.calls || 0)} 次 · ${f.tokens!=null ? "已上报 " + Number(f.tokens) + " tokens" : "未上报 Token"}`;
       const over = (f.policy?.stage_timeout_hint || 0) && (f.attempts || []).some((a) => (a.elapsed_seconds || 0) > f.policy.stage_timeout_hint);
       body = `
         <div class="callout${f.stage === "done" ? " ok" : ""}">
           <div class="callout-title">当前结论与下一步</div>
           <div class="callout-text">${esc(x.result || "尚无执行结论")}\n\n下一步：${esc(nextHint)}</div>
         </div>
+        ${qualityPanel(f)}
+        ${breakdown?`<details class="callout" open><summary>分环节 Token · 含返工</summary>${breakdown}<div class="field-note">输入与输出合计，缓存读取不重复累加。缺失用量不估算，辅助调用单列。</div></details>`:""}
         ${f.stage === "human" ? ["review", "verify"].map(id => {
           const last = (f.attempts || []).filter(a => a.stage === id && a.decision === "pass").pop();
           if (!last?.evidence?.manual) return "";
@@ -842,19 +917,24 @@ ${esc(last.summary || "")}</div></div>`;
         ${board?.scope ? `<div class="callout" style="margin-top:10px"><div class="callout-text">🧭 项目修改范围：<b>${esc(board.scope.label)}</b>${board.scope.note ? " · " + esc(board.scope.note) : ""}</div></div>` : ""}
         ${isFlow && f.current_model ? `<div class="callout${f.quota_hint ? " scope-warn" : ""}" style="margin-top:10px"><div class="callout-text">🤖 本轮成员模型：<b>${esc(f.current_model)}</b>${f.model_switchable && f.model_options?.length > 1 ? ` · 备用：${esc(f.model_options.slice(1).join("、"))}` : ""}${f.quota_hint ? ` · ⚠ 疑似额度/限流，${f.model_switchable && f.model_options?.length > 1 ? "可用「🔄 切换模型重试」" : "请先在「Agent 与阶段 → 成员模型方案」登记备用模型"}` : ""}</div></div>` : ""}
         <div class="field-note" style="margin-top:10px">⏱ ${esc(scale)}${over ? " · ⚠ 有阶段已超过预期耗时，可考虑暂停/提问或重试" : ""} · 轮次上限 ${esc(f.policy?.max_rounds || 3)}</div>
-        ${isFlow && f.stage_status === "waiting_input" ? `<div class="answer-box">
+        ${isFlow && !f.graph && f.stage_status === "waiting_input" ? `<div class="answer-box">
           <div class="section-title">回复人工提问</div>
           <div class="body-text" style="margin-bottom:8px">${esc(f.waiting_question || f.blocked_reason || "")}</div>
           <textarea id="answer-input" class="input" rows="2" placeholder="补充约束、修正方向或说明如何处理…"></textarea>
           <div style="margin-top:8px"><button class="btn btn-primary" id="btn-flow-answer" type="button">回复并继续（重试当前阶段）</button></div>
         </div>` : ""}
+        ${f.checkout ? `<div class="callout"><b>独立工作区 · ${f.publication === "applied" ? "已合入" : f.publication === "reverted" ? "已撤销" : "待合入"}</b>
+          <div class="body-text" style="overflow-wrap:anywhere">${esc(f.checkout)}</div>
+          <p class="field-note">在「协作中心 → 证据」查看实施版本和 changes.patch。合入仅修改主工程工作目录，不提交或推送。</p></div>` : ""}
+        ${f.execution?.log?.length ? `<div class="section-title">执行动态 ${f.execution.pid ? "· PID " + Number(f.execution.pid) : ""}</div>
+          <pre style="white-space:pre-wrap">${esc(f.execution.log.join("\n"))}</pre>` : ""}
         ${stageStripHtml(x)}
         <div class="section-title">字段</div>
         <div class="field-grid">
           <div class="k">当前环节</div><div>${isFlow ? `<span class="${flCls}">${esc(stageName(f.stage))} · ${esc(flText)}</span>` : `<span class="${tagCls}">${esc(tagText)}</span>`}</div>
           <div class="k">执行 Agent</div><div class="v">${esc(isFlow && f.current_agent ? agentLabel(f.current_agent) : x.assignee)}</div>
           <div class="k">轮次</div><div class="v">${isFlow ? `第 ${f.round} 轮` : "—"}</div>
-          <div class="k">模块</div><div><select class="select" id="meta-module">${(state.modules.includes(x.module) ? state.modules : [x.module, ...state.modules]).map((m) => `<option${m === x.module ? " selected" : ""}>${esc(m)}</option>`).join("")}</select></div>
+          <div class="k">模块</div><div><select class="select" id="meta-module" ${isFlow&&f.stage!=="draft"?"disabled":""}>${(state.modules.includes(x.module) ? state.modules : [x.module, ...state.modules]).map((m) => `<option${m === x.module ? " selected" : ""}>${esc(m)}</option>`).join("")}</select></div>
           <div class="k">优先级</div><div><select class="select" id="meta-prio">${["高", "中", "低"].map((m) => `<option${m === x.priority_label ? " selected" : ""}>${m}</option>`).join("")}</select></div>
           <div class="k">工作目录</div><div class="v">${x.workspace_path ? `📁 ${esc(x.workspace_path)} <span class="tag tag-blue">${esc(x.workspace_kind)}</span>` : "临时 scratch（未绑定项目文件夹）"}</div>
           <div class="k">原生 ID</div><div class="v">${esc(x.id)}</div>
@@ -866,13 +946,18 @@ ${esc(last.summary || "")}</div></div>`;
         <div class="body-text">${esc(x.body || "（无正文）")}</div>`;
     } else if (state.drawerTab === "stages") {
       const attempts = f.attempts || [];
-      body = `<p class="muted" style="margin-top:0">每个环节都直连派发给本机 ai-team 成员，顺序串行、上游产物自动传给下游；③/④ 报告结论不通过时按流程策略自动退回上游，同一张业务卡始终只占一个看板卡位。</p>
+      body = f.graph ? Object.entries(JSON.parse(f.graph).nodes).map(([key,n])=>
+        `<div class="stage-detail-card"><strong>${esc(key)} · ${esc(n.task)}</strong>
+          <p>${esc(({waiting:"等待",running:"运行中",question:"待回复",passed:"通过",failed:"阻塞",cancelled:"已停止"})[n.state])} · 第 ${Number(n.round||0)} 轮 · 依赖 ${esc(n.deps?.join("、")||"无")}</p>
+          <div class="body-text">${esc(n.reason||n.summary||"")}</div>
+          ${checkResults(attempts.find(a=>a.native_task_id===n.run)||{})}</div>`).join("") :
+        `<p class="muted" style="margin-top:0">每个环节都直连派发给本机 ai-team 成员，顺序串行、上游产物自动传给下游；③/④ 报告结论不通过时按流程策略自动退回上游，同一张业务卡始终只占一个看板卡位。</p>
         ${stages().map((s, idx) => {
           const list = attempts.filter((a) => a.stage === s.id);
           const cur = list.slice().reverse()[0];
           const stTag = !cur ? ["tag", "未开始"] : cur.decision === "pass" ? ["tag tag-green", "已通过"]
             : cur.decision === "rejected" ? ["tag tag-red", "结论不通过"]
-            : ["invalid","fail","interrupted"].includes(cur.decision) ? ["tag tag-red", "需处理"]
+            : ["invalid","fail","interrupted","cancelled"].includes(cur.decision) ? ["tag tag-red", "需处理"]
             : cur.decision === "stale" ? ["tag", "已过期"] : ["tag tag-purple", cur.native_status || "执行中"];
           return `<div class="stage-detail-card">
             <div class="stage-detail-head">
@@ -941,23 +1026,28 @@ ${esc(last.summary || "")}</div></div>`;
     }
 
     const actions = [];
+    if(isFlow) actions.push('<button class="btn btn-primary" id="btn-studio">协作中心</button>');
+    if (isFlow && f.current_task_id?.startsWith("local:") && ["queued","running"].includes(f.stage_status))
+      actions.push(`<button class="btn btn-subtle" id="btn-flow-cancel" type="button">停止本轮</button>`);
+    if (isFlow && f.stage === "done" && f.publication === "applied")
+      actions.push(`<button class="btn btn-subtle" id="btn-flow-revert" type="button">撤销合入</button>`);
     if (isFlow && f.stage === "draft") actions.push(`<button class="btn btn-primary" id="btn-flow-start" type="button">▶ 启动四环节</button>`);
     if (isFlow && f.stage === "human") {
-      actions.push(`<button class="btn btn-primary" id="btn-flow-approve" type="button">✓ 人工通过</button>`);
-      actions.push(`<button class="btn btn-subtle" id="btn-flow-return" type="button">↩ 退回重做</button>`);
+      actions.push(`<button class="btn btn-primary" id="btn-flow-approve" type="button">${f.checkout ? "通过并合入" : "✓ 人工通过"}</button>`);
+      if(!f.graph) actions.push(`<button class="btn btn-subtle" id="btn-flow-return" type="button">↩ 退回重做</button>`);
     }
-    if (isFlow && ["impl","review","verify"].includes(f.stage) && ["waiting_input","blocked"].includes(f.stage_status))
-      actions.push(`<button class="btn btn-subtle" id="btn-flow-return" type="button">↩ 退回重做</button>`);
-    if (isFlow && (f.stage_status === "blocked" || f.stage_status === "waiting_input")) actions.push(`<button class="btn btn-primary" id="btn-flow-retry" type="button">↻ 重试当前阶段</button>`);
-    if (isFlow && f.stage !== "draft" && f.stage !== "done") {
+    if (isFlow && !f.graph && ["impl","review","verify"].includes(f.stage) && ["waiting_input","blocked"].includes(f.stage_status))
+      if(!f.graph) actions.push(`<button class="btn btn-subtle" id="btn-flow-return" type="button">↩ 退回重做</button>`);
+    if (isFlow && !f.graph && (f.stage_status === "blocked" || f.stage_status === "waiting_input")) actions.push(`<button class="btn btn-primary" id="btn-flow-retry" type="button">↻ 重试当前阶段</button>`);
+    if (isFlow && !f.graph && ["plan","impl","review","verify"].includes(f.stage)) {
       actions.push(f.paused
         ? `<button class="btn btn-subtle" id="btn-flow-resume" type="button">▶ 恢复</button>`
         : `<button class="btn btn-subtle" id="btn-flow-pause" type="button">⏸ 暂停</button>`);
-      actions.push(`<button class="btn btn-subtle" id="btn-flow-ask" type="button">❓ 向人工提问</button>`);
+      if (!["queued","running"].includes(f.stage_status)||f.current_task_id?.startsWith("local:")) actions.push(`<button class="btn btn-subtle" id="btn-flow-ask" type="button">❓ 向人工提问</button>`);
       if (f.model_switchable && (f.model_options || []).length > 1)
         actions.push(`<button class="btn btn-subtle" id="btn-flow-model" type="button">🔄 切换模型重试</button>`);
     }
-    actions.push(`<button class="btn btn-subtle" id="btn-dispatch-one" type="button">▶ 派发一次</button>`);
+    if (!isFlow) actions.push(`<button class="btn btn-subtle" id="btn-dispatch-one" type="button">▶ 派发一次</button>`);
     if (!isFlow) {
       actions.push(x.status !== "blocked" ? `<button class="btn btn-subtle" id="btn-block" type="button">阻塞</button>` : `<button class="btn btn-subtle" id="btn-unblock" type="button">解除阻塞</button>`);
       actions.push(x.status !== "archived" ? `<button class="btn btn-subtle" id="btn-archive" type="button">归档</button>` : "");
@@ -988,14 +1078,31 @@ ${esc(last.summary || "")}</div></div>`;
     bindAct("#btn-block", () => changeStatus("blocked"));
     bindAct("#btn-unblock", () => changeStatus("unblock"));
     bindAct("#btn-archive", () => changeStatus("archived"));
+    bindAct("#btn-studio",()=>studio(x));
+    bindAct("#q-hold",()=>flowAction("quality",{hold:!f.quality.hold}));
+    bindAct("#q-note",()=>{const note=prompt("补充给后续执行的事实",f.quality.note||"");if(note!==null)flowAction("quality",{note});});
+    bindAct("#q-now",()=>{
+      const key=f.graph?prompt("失败节点编号",Object.keys(JSON.parse(f.graph).nodes).find(k=>JSON.parse(f.graph).nodes[k].state==="failed")||""):"impl";
+      if(key&&confirm("已核对旧执行退出及残留改动？诊断与实施分别计费。"+(!f.graph&&!f.checkout?"原地写入无法撤销。":"")))flowAction("takeover",{key});
+    });
     bindAct("#btn-flow-start", () => flowAction("start"));
-    bindAct("#btn-flow-approve", () => flowAction("approve"));
+    bindAct("#btn-flow-approve", () => {
+      const warnings=[...new Set((f.attempts||[]).filter(a=>a.decision==="pass").map(a=>a.evidence?.warning).filter(Boolean))];
+      const question=(warnings.length?"请先核对以下人工事项（含历史轮次）\n"+warnings.join("\n")+"\n":"")+(f.checkout?"将已验证的补丁应用到主工程工作目录？若目标文件已改变会停止。":"确认通过验收？");
+      if (confirm(question)) flowAction("approve");
+    });
+    bindAct("#btn-flow-cancel", () => {
+      if (confirm("停止当前排队或正在运行的本机执行及子进程？已经写入的文件会保留。")) flowAction("cancel");
+    });
+    bindAct("#btn-flow-revert", () => {
+      if (confirm("撤销这张卡合入的补丁并返回人工验收？如检测到后续改动会停止。")) flowAction("revert");
+    });
     bindAct("#btn-flow-retry", () => flowAction("retry"));
     bindAct("#btn-flow-model", () => showModelModal(x));
     bindAct("#btn-flow-return", () => showReturnModal(x));
     bindAct("#btn-flow-pause", () => showAskModal("暂停流程", "填写暂停原因（可选）", "暂停后推进器不再交接下一环节", "pause", "暂停"));
     bindAct("#btn-flow-resume", () => flowAction("resume"));
-    bindAct("#btn-flow-ask", () => showAskModal("向人工提问", "写下需要人工确认的问题", "流程会停在等待回复状态，回复后从当前阶段重试", "ask", "发出提问"));
+    bindAct("#btn-flow-ask", () => showAskModal("向人工提问", "写下需要人工确认的问题", "正在运行的直连任务会停止，已写入的改动保留。回复后从当前阶段重试", "ask", "发出提问"));
     bindAct("#btn-flow-answer", async () => {
       const answer = $("#answer-input")?.value.trim();
       if (!answer) return toast("请填写回复内容", true);
@@ -1066,9 +1173,9 @@ ${esc(last.summary || "")}</div></div>`;
     if (!state.selectedId) return;
     try {
       await api(`/api/boards/${encodeURIComponent(state.slug)}/flow/${encodeURIComponent(state.selectedId)}/${action}`, {
-        method: "POST", body: JSON.stringify(extra),
+        method: "POST", body: JSON.stringify({revision:state.detail?.flow?.revision, expected:state.detail?.flow?.current_task_id || "", workspace:state.detail?.flow?.checkout || "", ...extra}),
       });
-      toast({ start: "四环节流程已启动", approve: "人工验收通过，任务已完成",
+      toast({ cancel:"已停止本轮，可核对后重试", revert:"已撤销本次合入", start: "四环节流程已启动", approve: "人工验收通过，任务已完成",
               return: "已退回指定阶段并重跑", retry: "已重新派发当前阶段",
               pause: "流程已暂停", resume: "流程已恢复", ask: "问题已发出，等待人工回复",
               answer: "已记录回复并重试当前阶段",
@@ -1183,7 +1290,7 @@ ${esc(last.summary || "")}</div></div>`;
     const preview = stages().map((s) => `${s.short}→${agentLabel(sa[s.id])}`).join(" · ");
     showModal(`
       <h2>一句话建卡 · ${esc(state.slug)}</h2>
-      <p class="muted" style="margin-top:-8px">说一件事就建一张业务卡。先停在「待定」不调模型；启动后由四个 Agent 依次完成方案、实施、评审、验收，最后交给你人工确认。</p>
+      <p class="muted" style="margin-top:-8px">说一件事就建一张业务卡。默认保存在「待定」，不调用模型。小任务可启动四环节。多分支任务创建后打开「协作中心」拆分。</p>
       ${board?.workdir ? `<div class="callout" style="margin-bottom:12px"><div class="callout-text">📁 本卡所有环节将在项目文件夹 <code>${esc(board.workdir)}</code> 内执行</div></div>` : ""}
       ${board?.scope ? `<div class="callout" style="margin-bottom:12px"><div class="callout-text">🧭 本项目修改范围：<b>${esc(board.scope.label)}</b>${board.scope.note ? " · " + esc(board.scope.note) : ""}<br/><span class="muted">四环节任务单与评审/验收均强制遵守，范围外内容只输出交接清单。</span></div></div>` : ""}
       <div class="callout" style="margin-bottom:12px"><div class="callout-text">当前工程级阶段分配：${esc(preview)} → 人工验收<br/><span class="muted">可在看板顶部列头或「Agent 与阶段」页全局调整</span></div></div>
@@ -1210,19 +1317,22 @@ ${esc(last.summary || "")}</div></div>`;
     $("#m-submit").addEventListener("click", async () => {
       const title = $("#f-title").value.trim();
       if (!title) return toast("请输入一句话需求", true);
+      const startNow=$("#f-autostart").checked;
+      const submit=$("#m-submit");
+      submit.disabled=true;
       try {
         const d = await api(`/api/boards/${encodeURIComponent(state.slug)}/issues`, {
           method: "POST", body: JSON.stringify({
             title, body: $("#f-body").value.trim(), status: "triage",
             module: $("#f-module").value, priority_label: $("#f-prio").value,
-            auto_start: $("#f-autostart").checked,
+            auto_start: startNow,
           }),
         });
         hideModal();
-        toast($("#f-autostart") ? `已创建 ${d.meta.issue_key} 并启动四环节` : `已保存为待定 ${d.meta.issue_key}，未调用模型`);
+        toast(d.start_error?"已保存待定，启动失败："+d.start_error:startNow ? `已创建 ${d.meta.issue_key} 并启动四环节` : `已保存为待定 ${d.meta.issue_key}，未调用模型`);
         await loadIssues();
         loadDetail(d.task_id);
-      } catch (e) { toast(e.message, true); }
+      } catch (e) { toast(e.message, true); } finally {submit.disabled=false;}
     });
   }
 
@@ -1841,6 +1951,8 @@ ${esc(last.summary || "")}</div></div>`;
 
   // ---------- 事件绑定与启动 ----------
   function bind() {
+    $("#btn-inbox").onclick=()=>state.slug?studio(null,"收件箱"):toast("请先选择项目",true);
+    $("#btn-project-studio").onclick=()=>state.slug?studio(null):toast("请先选择项目",true);
     $("#btn-refresh").addEventListener("click", () => { loadHealth(); loadBoards(); loadIssues(); loadAgentConfig().catch(() => {}); loadModules().catch(() => {}); loadAiTeamStatus().catch(() => {}); toast("已刷新"); });
     $("#btn-dispatch").addEventListener("click", triggerDispatch);
     $("#btn-create").addEventListener("click", async () => { await loadAgentConfig(); showCreateIssue(); });
@@ -1875,7 +1987,7 @@ ${esc(last.summary || "")}</div></div>`;
       if (e.target.id === "modal-backdrop" && !$("#modal-backdrop").classList.contains("busy")) hideModal();
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !$("#modal-backdrop").classList.contains("busy")) { hideModal(); closeDrawer(); }
+      if (e.key === "Escape" && !document.querySelector("dialog[open]") && !$("#modal-backdrop").classList.contains("busy")) { hideModal(); closeDrawer(); }
     });
   }
 

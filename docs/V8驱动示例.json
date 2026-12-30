@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "drivers": {
+    "offline-wallet": {
+      "version": "1.0-lab",
+      "fixture": true,
+      "maxAge": 86400,
+      "timeout": 45,
+      "cases": {
+        "claim": {
+          "argv": [
+            "{python}",
+            "-B",
+            "E:/hermes-workbench/tests/reward_game.py",
+            "{run}",
+            "fixed"
+          ],
+          "expect": {
+            "initial": 0,
+            "issued": 1,
+            "client": 10,
+            "duplicate": 0,
+            "retry": 0,
+            "invalid": 400,
+            "before": 10,
+            "login": 10,
+            "server": 10,
+            "storage": 10
+          },
+          "files": [
+            "server.log"
+          ]
+        }
+      }
+    }
+  }
+}
